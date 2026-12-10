@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(wvmcc VERSION 1.0.0)
+project(wvmcc VERSION 1.1.0)
 set(PROJECT_ROOT ${CMAKE_CURRENT_LIST_DIR})
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED 11)
