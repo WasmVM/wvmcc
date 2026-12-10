@@ -6,6 +6,7 @@
 #include <deque>
 #include <istream>
 #include <unordered_set>
+#include <vector>
 #include "../common.hpp"
 
 namespace wvmcc {
@@ -21,6 +22,85 @@ enum class PPTokenKind {
     Newline,
     Other
 };
+
+// #168: one element of a decoded literal before it is encoded for its prefix.
+// `raw` marks an octal/hexadecimal escape, whose value is a code unit of the
+// literal's type (6.4.4.4p6-p9); every other element (source character,
+// simple escape, UCN) is a code point.
+struct LiteralUnit {
+    uint32_t value;
+    bool raw;
+};
+
+// #168: encode decoded literal elements for a literal prefix ("", "u8", "u",
+// "U", "L"), as little-endian code units. Unprefixed and u8 literals are UTF-8
+// (a raw escape is one byte); u is UTF-16 (a code point above U+FFFF becomes a
+// surrogate pair); U and L are UTF-32 (wchar_t is a 32-bit int). The element
+// size in bytes is stored in `elemSize`, the number of code units in `units`.
+inline std::string encodeLiteralUnits(const std::vector<LiteralUnit>& in,
+                                      const std::string& prefix,
+                                      size_t& elemSize, size_t& units) {
+    std::string out;
+    units = 0;
+    auto put = [&](uint32_t v, size_t n) {
+        for (size_t i = 0; i < n; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+        ++units;
+    };
+    if (prefix == "u") {
+        elemSize = 2;
+        for (const auto& u : in) {
+            if (!u.raw && u.value > 0xFFFF) {
+                uint32_t c = u.value - 0x10000;
+                put(0xD800 | (c >> 10), 2);
+                put(0xDC00 | (c & 0x3FF), 2);
+            } else {
+                put(u.value & 0xFFFF, 2);
+            }
+        }
+    } else if (prefix == "U" || prefix == "L") {
+        elemSize = 4;
+        for (const auto& u : in) put(u.value, 4);
+    } else {
+        elemSize = 1;
+        for (const auto& u : in) {
+            uint32_t cp = u.value;
+            if (u.raw || cp <= 0x7F) { put(cp & 0xFF, 1); continue; }
+            if (cp <= 0x7FF) {
+                put(0xC0 | ((cp >> 6) & 0x1F), 1);
+                put(0x80 | (cp & 0x3F), 1);
+            } else if (cp <= 0xFFFF) {
+                put(0xE0 | ((cp >> 12) & 0x0F), 1);
+                put(0x80 | ((cp >> 6) & 0x3F), 1);
+                put(0x80 | (cp & 0x3F), 1);
+            } else {
+                put(0xF0 | ((cp >> 18) & 0x07), 1);
+                put(0x80 | ((cp >> 12) & 0x3F), 1);
+                put(0x80 | ((cp >> 6) & 0x3F), 1);
+                put(0x80 | (cp & 0x3F), 1);
+            }
+        }
+    }
+    return out;
+}
+
+// #168: decode UTF-8 bytes into code points (one per byte when malformed);
+// used for literals that carry no decoded elements (e.g. stringification).
+inline std::vector<LiteralUnit> literalUnitsFromUtf8(const std::string& s) {
+    std::vector<LiteralUnit> out;
+    for (size_t p = 0; p < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[p]);
+        size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        bool ok = n > 0 && p + n <= s.size();
+        for (size_t k = 1; ok && k < n; ++k)
+            if ((static_cast<unsigned char>(s[p + k]) & 0xC0) != 0x80) ok = false;
+        if (!ok) { out.push_back({c, false}); ++p; continue; }
+        uint32_t cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[p + k]) & 0x3F);
+        out.push_back({cp, false});
+        p += n;
+    }
+    return out;
+}
 
 struct PPToken {
     PPTokenKind kind;
@@ -50,6 +130,9 @@ struct PPToken {
     // decoded bytes (not including surrounding quotes or prefix).
     std::optional<uint32_t> decodedCharValue;
     std::optional<std::string> decodedString;
+    // #168: the decoded elements of a string literal, kept so the lexer can
+    // encode them for the prefix that results from phase-6 concatenation.
+    std::optional<std::vector<LiteralUnit>> decodedUnits;
 };
 
 class SourceBuffer {

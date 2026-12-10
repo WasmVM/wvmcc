@@ -1,5 +1,6 @@
 // Unit tests for the _Pragma operator (ISO C17 6.10.9) — #108 — and the
-// silently-accepted `#pragma STDC FP_CONTRACT` (6.10.6p2 / 6.5p8) — #113.
+// silently-accepted `#pragma STDC FP_CONTRACT` (6.10.6p2 / 6.5p8) — #113 —
+// and `FENV_ACCESS` / `CX_LIMITED_RANGE` (6.10.6p2, 7.6.1, 7.3.4) — #291.
 #include "pp/Preprocessor.hpp"
 #include <fstream>
 #include <string>
@@ -140,6 +141,44 @@ static int test_stdc_fp_contract_accepted() {
     return 0;
 }
 
+// FENV_ACCESS and CX_LIMITED_RANGE (6.10.6p2, 7.6.1, 7.3.4) are accepted
+// silently like FP_CONTRACT, in all three states, via both the directive and
+// the operator; a malformed state still takes the unknown-pragma warning.
+static int test_stdc_fenv_cx_limited_accepted() {
+    PPResult r;
+    if (runPP("temp_pragma_op8.c",
+              "#pragma STDC FENV_ACCESS ON\n"
+              "#pragma STDC FENV_ACCESS OFF\n"
+              "#pragma STDC FENV_ACCESS DEFAULT\n"
+              "#pragma STDC CX_LIMITED_RANGE ON\n"
+              "#pragma STDC CX_LIMITED_RANGE OFF\n"
+              "#pragma STDC CX_LIMITED_RANGE DEFAULT\n"
+              "_Pragma(\"STDC FENV_ACCESS ON\")\n"
+              "_Pragma(\"STDC FENV_ACCESS OFF\")\n"
+              "_Pragma(\"STDC FENV_ACCESS DEFAULT\")\n"
+              "_Pragma(\"STDC CX_LIMITED_RANGE ON\")\n"
+              "_Pragma(\"STDC CX_LIMITED_RANGE OFF\")\n"
+              "_Pragma(\"STDC CX_LIMITED_RANGE DEFAULT\")\n", r)) return 1;
+    if (!r.diags.empty()) {
+        std::cerr << "expected FENV_ACCESS/CX_LIMITED_RANGE to be accepted silently; got "
+                  << r.diags.size() << " diagnostic(s), first: " << r.diags[0].message << "\n";
+        return 2;
+    }
+    if (countSignificant(r) != 0) {
+        std::cerr << "expected the pragmas to produce no tokens\n"; return 3;
+    }
+    PPResult r2;
+    if (runPP("temp_pragma_op9.c",
+              "#pragma STDC FENV_ACCESS MAYBE\n"
+              "#pragma STDC CX_LIMITED_RANGE MAYBE\n", r2)) return 4;
+    if (r2.diags.size() != 2
+        || !hasDiag(r2, Diagnostic::Severity::Warning, "#pragma: STDC FENV_ACCESS MAYBE")
+        || !hasDiag(r2, Diagnostic::Severity::Warning, "#pragma: STDC CX_LIMITED_RANGE MAYBE")) {
+        std::cerr << "expected one unknown-pragma warning per malformed state\n"; return 5;
+    }
+    return 0;
+}
+
 #define RUN(fn) \
     do { \
         int r = fn(); \
@@ -154,6 +193,7 @@ int main() {
     RUN(test_pragma_operator_from_macro);
     RUN(test_pragma_operator_bad_operand);
     RUN(test_stdc_fp_contract_accepted);
+    RUN(test_stdc_fenv_cx_limited_accepted);
     std::cout << "All _Pragma operator tests passed!\n";
     return 0;
 }

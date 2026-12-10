@@ -6,24 +6,24 @@
 
 namespace wvmcc::codegen::startwrapper {
 
-// #98: shadow-stack (mem[1]) sizing. The shadow stack holds C call frames AND
-// the crt0-built argv[] block (emitStartWrapper writes argv into mem[1] at
-// SP-relative offsets). mem[1] is sized to the largest single frame plus a
-// fixed reserve for call-depth nesting and argv, and `__stack_pointer` is
-// initialized to the top of mem[1] (the stack grows downward). Both the
+// #300: the shadow stack (mem[1]) holds C call frames AND the crt0-built
+// argv[] block. It grows upward from 0: `__stack_pointer` starts at 0, mem[1]
+// starts at one page, and every place that raises SP first makes mem[1] reach
+// the new SP, calling the grow helper below when it does not. Both the
 // freestanding compiler (ModuleCodegen) and the linker (Crt0Synth) use these.
 constexpr uint64_t kWasmPageSize = 65536;
-// Reserve on top of the largest single frame. One page preserves the legacy
-// 64 KiB stack budget for call depth + argv, while the largest frame gets its
-// own room above it — so this strictly dominates the old fixed 1-page stack.
-constexpr uint64_t kShadowStackReserve = kWasmPageSize;
-// Page-rounded mem[1] byte size for a module whose largest frame is maxFrame.
-// The stack pointer is initialized to this value.
-inline uint64_t shadowStackSize(uint64_t maxFrame) {
-    uint64_t pages = (maxFrame + kShadowStackReserve + kWasmPageSize - 1) / kWasmPageSize;
-    if (pages < 1) pages = 1;
-    return pages * kWasmPageSize;
-}
+
+// The grow helper, `(i64 end) -> ()`: grows mem[`memidx`] by exactly the pages
+// needed to hold byte address `end` (an untagged mem[1] address), or traps
+// (`unreachable`) when it cannot. A linkable TU imports it under this name
+// from `env`; the linker defines it, and a freestanding module defines it
+// itself.
+constexpr const char* kStackGrowName = "__wvmcc_stack_grow";
+// #298: the helper traps when `end` is past this, 2^60, the first offset a
+// tagged pointer cannot name. So SP stays below it, and with VLAs capped at the
+// same size, SP + n cannot wrap. Mirrors FunctionCodegen::kStackLimit.
+constexpr uint64_t kStackLimit = (uint64_t)1 << 60;
+WasmVM::WasmFunc makeStackGrowFunc(WasmVM::WasmModule& module, WasmVM::index_t memidx);
 
 // #98: high-nibble tag marking an i64 pointer value as referring to mem[1] (the
 // shadow stack). Mirrors FunctionCodegen::kMemidxShift — argv pointers handed to
@@ -74,6 +74,7 @@ void emitStartWrapper(WasmVM::WasmModule& module,
                       const SysProcImports& sysProc,
                       WasmVM::index_t mainFuncIdx,
                       bool mainHasArgv,
+                      WasmVM::index_t stackGrowIdx,
                       std::optional<WasmVM::index_t> atExitFlushIdx = std::nullopt,
                       std::optional<WasmVM::index_t> libcExitIdx = std::nullopt);
 

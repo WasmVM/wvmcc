@@ -52,5 +52,31 @@ int main(void)
         if (*q != 7) return 7;
     }
 
+    /* A negative double RHS also converts toward zero. */
+    {
+        int i = 0;
+        i = -2.7;
+        if (i != -2) return 8;
+    }
+
+    /* An integer RHS is converted to a floating LHS. */
+    {
+        double d = 0.0;
+        d = 5;
+        if (d != 5.0) return 9;
+    }
+
+    /* A pointer RHS converts to _Bool: non-null -> 1, null -> 0. */
+    {
+        int x = 0;
+        int *p = &x;
+        _Bool b = 0;
+        b = p;
+        if (b != 1) return 10;
+        p = 0;
+        b = p;
+        if (b != 0) return 11;
+    }
+
     return 0;
 }

@@ -9,5 +9,6 @@ exclude
 .antlr/
 *.a
 Testing/
-*.logtests/integration/phase2/*.wasm
+*.log
+tests/integration/phase2/*.wasm
 .claude

@@ -386,6 +386,13 @@ std::optional<ConstExprParser::Value> ConstExprParser::tryParseCharConst(const P
     if (tok.kind != PPTokenKind::CharConst) return std::nullopt;
 
     std::string ch = tok.lexeme;
+    // #292: an unprefixed constant decoded by the preprocessor carries its int
+    // value (a single byte as (int)(char), several bytes packed, docs/spec.md);
+    // sign-extend it.
+    if (tok.decodedCharValue.has_value() && !ch.empty() && ch.front() == '\'') {
+        pos++;
+        return Value{ static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(*tok.decodedCharValue))), false };
+    }
     if (ch.size() >= 3 && ch.front() == '\'' && ch.back() == '\'') {
         ch = ch.substr(1, ch.size() - 2);
         if (ch.size() == 1) {

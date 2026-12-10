@@ -17,6 +17,8 @@ add_standard_run_test(lang-6.3.1.8-02 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_c
 add_standard_run_test(lang-6.3.1.8-04 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.1.8_uac_signed_holds_all_unsigned.c supported)
 add_standard_run_test(lang-6.3.1.8-03 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.1.8_uac_unsigned_rank_ge_signed.c supported)
 add_standard_run_test(lang-6.3.2.1-03 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.2.1_array_to_pointer_decay.c supported)
+# #319: an array operand decays to a pointer where a scalar is required.
+add_standard_run_test(lang-6.3.2.1-03-scalar-contexts ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.2.1_array_decay_scalar_contexts.c supported)
 add_standard_run_test(lang-6.3.2.1-04 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.2.1_function_to_pointer_decay.c supported)
 add_standard_run_test(lang-6.3.2.1-01 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.2.1_lvalue_conversion_yields_value.c supported)
 add_standard_compile_fail(lang-6.3.2.1-02 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.3_conversions/6.3.2.1_nonmodifiable_lvalue_assignment_rejected.c supported)

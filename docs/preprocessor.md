@@ -179,12 +179,14 @@ private:
 | Conditional directives | ✅ | All variants |
 | Constant expressions | ✅ | C17 §6.6 (except `sizeof`) |
 | `#include` directives | ✅ | Paths, macros, cycles |
-| Predefined macros | ✅ | `__FILE__`, `__LINE__` (dynamic), `__DATE__`, `__TIME__`, `__STDC__`, `__STDC_VERSION__`, `__STDC_HOSTED__`, `__STDC_NO_ATOMICS__`, `__STDC_NO_COMPLEX__`, `__STDC_NO_THREADS__` |
+| Predefined macros | ✅ | `__FILE__`, `__LINE__` (dynamic), `__DATE__`, `__TIME__`, `__STDC__`, `__STDC_VERSION__`, `__STDC_HOSTED__`, `__STDC_NO_ATOMICS__`, `__STDC_NO_COMPLEX__`, `__STDC_NO_THREADS__`, `__STDC_UTF_16__`, `__STDC_UTF_32__` |
 | `#error`, `#warning` | ✅ | Full support with conditional checks |
 | `#line`, `#pragma` | ✅ | Full support with validation |
 | `#pragma once` | ✅ | Honored; guarded file included once |
 | `_Pragma("...")` operator | ✅ | 6.10.9: destringized and processed as `#pragma`, including from macro expansion (#108) |
 | `#pragma STDC FP_CONTRACT` | ✅ | Accepted as a no-op — contraction is permanently OFF (`docs/spec.md`, #113) |
+| `#pragma STDC FENV_ACCESS` | ✅ | Accepted as a no-op — default off; no `<fenv.h>`, no floating-point environment (`docs/spec.md`) |
+| `#pragma STDC CX_LIMITED_RANGE` | ✅ | Accepted as a no-op — no complex types, `__STDC_NO_COMPLEX__` (`docs/spec.md`) |
 
 ## Error Handling
 - All directive errors must include `SourcePos` (line, column)

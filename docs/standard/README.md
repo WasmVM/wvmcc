@@ -92,7 +92,7 @@ placed **inline** under the standard section that governs them.
 
 **Assignment precedence** (record the basis in Notes):
 1. Milestone/phase doc marks the milestone **closed** → `supported`; mid-flight → `partial`.
-2. `docs/spec.md` explicitly defers it (VLAs, `_Complex`, `_Atomic`, `<threads.h>`) → `deferred`.
+2. `docs/spec.md` explicitly defers it (`_Complex`, `_Atomic`, `<threads.h>`) → `deferred`.
 3. Permanent intentional divergence (`long double == double`, LP64, signed-`char` default, no
    freestanding host syscalls) → `by-design`.
 4. Otherwise not yet reached → `deferred`.
@@ -155,3 +155,34 @@ The prerequisites surfaced while materializing it have since been resolved:
 - **Freestanding headers** — `<float.h>`, `<iso646.h>`, `<stdalign.h>`, `<stdnoreturn.h>` (required
   per 4p6) are now in `runtime/include` and exercised by
   `tests/standard/language/4_conformance/4_freestanding_headers.c`.
+
+---
+
+## Run on WasmVM v1.5 (2026-09-09, #132)
+
+The suite after the move to WasmVM v1.5:
+
+| | |
+|---|---|
+| rows | 615 |
+| `status-supported` | 533, all passing |
+| failing | 2, both `status-deferred` (`std-lang-6.7.1-03`, `std-lang-6.7.6.2-04`) |
+
+Those two are the same deferred rows that were red before the move, so nothing in the
+suite changed state.
+
+### What v1.5 changes for a wvmcc program
+
+v1.5 altered four instruction behaviours. Which of them can reach a wvmcc program is a
+question about what wvmcc emits, so it was settled by looking:
+
+| v1.5 change | Reaches wvmcc? |
+|---|---|
+| `memory.copy` checks its destination and copies like `memmove` | **No.** wvmcc emits no `memory.copy`, and libc's `memmove` is a plain C loop. |
+| `f32`/`f64` `min`/`max` return NaN when either operand is NaN | **No.** wvmcc emits neither instruction; libc's `fmin`/`fmax` test for NaN in C. |
+| shift counts taken modulo the operand width | **Yes**, wvmcc emits shifts — but measured on both interpreters, `i32`/`i64` `shl` and `shr_s` with counts of 33, 65 and −1 already behaved this way. No observable change. |
+| integer division by zero and `INT_MIN / -1` trap | **Yes, and this one is visible.** `7 / 0` produced a value before and traps now. Undefined behaviour in C either way, so both are conforming, but a program that relied on the old outcome will now stop. |
+
+The typed-result `if` workaround for #120 was removed in the same batch, after a probe on
+both interpreters showed the old one gets a typed-result block above other operands wrong
+and v1.5 gets it right.

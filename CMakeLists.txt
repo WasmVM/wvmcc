@@ -21,6 +21,15 @@ endif()
 # Find WasmVM dependency
 find_package(WasmVM REQUIRED)
 
+# The wasm -> wasm optimizer (git submodule, wasmvm/optimizations). It picks up
+# the WASMVM_INCLUDE_DIR / WASMVM_LIBRARY found above, so it is compiled
+# against the same WasmVM as wvmcc. Its own tools and tests are not built here.
+if(NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/third_party/optimizations/CMakeLists.txt)
+    message(FATAL_ERROR
+        "third_party/optimizations is empty. Run: git submodule update --init")
+endif()
+add_subdirectory(third_party/optimizations EXCLUDE_FROM_ALL)
+
 # Project layout
 set(SRC_ROOT ${PROJECT_ROOT}/src)
 file(GLOB_RECURSE WVMCC_SOURCES
@@ -29,13 +38,37 @@ file(GLOB_RECURSE WVMCC_SOURCES
     ${SRC_ROOT}/parser/*.cpp
     ${SRC_ROOT}/codegen/*.cpp
     ${SRC_ROOT}/link/*.cpp
+    ${SRC_ROOT}/opt/*.cpp
 )
 
-add_executable(wvmcc ${WVMCC_SOURCES})
-target_include_directories(wvmcc PRIVATE ${WASMVM_INCLUDE_DIR})
-target_link_directories(wvmcc PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc PRIVATE ${WASMVM_LIBRARY})
+# Everything except the driver's main() is compiled once into wvmcc_core and
+# linked into both the wvmcc driver and every unit test (#306), instead of each
+# test target recompiling the heavy TUs it uses. It is a static library so a
+# test pulls in only the members it references.
+set(WVMCC_MAIN ${SRC_ROOT}/exec/main.cpp)
+list(REMOVE_ITEM WVMCC_SOURCES ${WVMCC_MAIN})
+if("${WVMCC_SOURCES}" MATCHES "/exec/main\\.cpp")
+    message(FATAL_ERROR "exec/main.cpp must not be part of wvmcc_core")
+endif()
+add_library(wvmcc_core STATIC ${WVMCC_SOURCES})
+target_include_directories(wvmcc_core PUBLIC ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc_core PUBLIC ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc_core PUBLIC ${WASMVM_LIBRARY} WasmVM_opt)
+
+add_executable(wvmcc ${WVMCC_MAIN})
+target_link_libraries(wvmcc PRIVATE wvmcc_core)
 target_compile_definitions(wvmcc PRIVATE WVMCC_VERSION="${PROJECT_VERSION}")
+# #310, optimizations#10: the level wvmcc uses when no -O option is given.
+# O0 builds a wvmcc that skips its optimizations unless told otherwise, as if
+# every invocation passed -O0 (the AST passes and the wasm optimizer alike), so
+# the whole test suite (and the runtime) can be run without them; for testing.
+# Normal builds use O2.
+set(WVMCC_DEFAULT_OPT_LEVEL "O2" CACHE STRING "Optimization level wvmcc uses when no -O option is given (O0, Os or O2)")
+set_property(CACHE WVMCC_DEFAULT_OPT_LEVEL PROPERTY STRINGS O0 Os O2)
+if(NOT WVMCC_DEFAULT_OPT_LEVEL MATCHES "^(O0|Os|O2)$")
+    message(FATAL_ERROR "WVMCC_DEFAULT_OPT_LEVEL must be O0, Os or O2, not '${WVMCC_DEFAULT_OPT_LEVEL}'")
+endif()
+target_compile_definitions(wvmcc PRIVATE WVMCC_DEFAULT_OPT_LEVEL=${WVMCC_DEFAULT_OPT_LEVEL})
 # The installed binary must still find the WasmVM shared library (its
 # install_name is @rpath/libWasmVM.dylib on macOS) — keep the lib dir as an
 # RPATH after install stripping.

@@ -1,4 +1,5 @@
 #include "SymbolResolver.hpp"
+#include "TagRefs.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -132,6 +133,72 @@ void resolveGlobalImports(LinkContext& ctx) {
     m.imports = std::move(kept);
 }
 
+// Resolve cross-module TAG imports against the merged exports by name — the
+// exception-handling analogue of function and global resolution. The libc TU
+// that owns a tag defines and exports it; every other TU imports one of the
+// same name and throws or catches it. Both sides must end up naming one tag,
+// or a `throw` in one TU is simply not caught by a `try_table` in another.
+//
+// Imported tags occupy the low slots of the tag index space, so dropping the
+// resolved ones shifts the defined tags down by the resolved count — the same
+// shape as resolveGlobalImports.
+void resolveTagImports(LinkContext& ctx) {
+    auto& m = ctx.output;
+
+    std::unordered_map<std::string, WasmVM::index_t> tagExport; // name → tag idx
+    for (const auto& ex : m.exports) {
+        if (ex.desc == WasmVM::WasmExport::DescType::tag)
+            tagExport[ex.name] = ex.index;
+    }
+
+    std::vector<WasmVM::index_t> tagRemap; // old tag-import idx → new tag idx
+    std::vector<WasmVM::WasmImport> kept;
+    WasmVM::index_t newTagImportIdx = 0;
+    int resolvedCount = 0;
+    std::vector<bool> isResolved;
+    std::vector<WasmVM::index_t> oldTarget; // valid only when isResolved[i]
+
+    for (const auto& imp : m.imports) {
+        if (std::holds_alternative<WasmVM::TagType>(imp.desc)) {
+            auto it = tagExport.find(imp.name);
+            const bool isHost = isHostModule(imp.module, ctx.opts);
+            const bool resolve = !isHost && it != tagExport.end();
+            if (resolve) {
+                isResolved.push_back(true);
+                oldTarget.push_back(it->second);
+                tagRemap.push_back(0); // fixed below
+                ++resolvedCount;
+            } else {
+                isResolved.push_back(false);
+                oldTarget.push_back(0);
+                tagRemap.push_back(newTagImportIdx++);
+                kept.push_back(imp);
+            }
+        } else {
+            kept.push_back(imp);
+        }
+    }
+
+    if (resolvedCount == 0) return; // leave the imports and index space as-is
+
+    const WasmVM::index_t oldTagImportCount = (WasmVM::index_t)tagRemap.size();
+    const WasmVM::index_t newTagImportCount = newTagImportIdx;
+    auto remapDefinedTag = [&](WasmVM::index_t old) -> WasmVM::index_t {
+        return newTagImportCount + (old - oldTagImportCount);
+    };
+    for (size_t i = 0; i < tagRemap.size(); ++i) {
+        if (isResolved[i]) tagRemap[i] = remapDefinedTag(oldTarget[i]);
+    }
+    auto remapTag = [&](WasmVM::index_t old) -> WasmVM::index_t {
+        if (old < tagRemap.size()) return tagRemap[old];
+        return remapDefinedTag(old);
+    };
+
+    forEachTagRef(m, [&](WasmVM::index_t& idx) { idx = remapTag(idx); });
+
+    m.imports = std::move(kept);
+}
+
 // Imports that are runtime contracts (satisfied by the host at instantiation
 // or by crt0), never user externs — mirrors the diagnostics allow-list. These
 // are kept even when nothing in the module references them.
@@ -144,6 +211,52 @@ bool isRuntimeImport(const WasmVM::WasmImport& imp, const LinkOptions& opts) {
     if (isHostModule(imp.module, opts)) return true;
     if (imp.module == "env" && kEnvRuntimeState.count(imp.name) > 0) return true;
     return false;
+}
+
+// Tag analogue of pruneUnreferencedFunctionImports: a tag import nothing
+// throws, catches or re-exports imposes no link requirement, so drop it rather
+// than emit a module the host cannot instantiate.
+void pruneUnreferencedTagImports(LinkContext& ctx) {
+    auto& m = ctx.output;
+
+    std::unordered_set<WasmVM::index_t> referenced;
+    forEachTagRef(const_cast<const WasmVM::WasmModule&>(m),
+                  [&](const WasmVM::index_t& idx) { referenced.insert(idx); });
+
+    std::vector<WasmVM::index_t> tagRemap;
+    std::vector<WasmVM::WasmImport> kept;
+    WasmVM::index_t newTagImportIdx = 0;
+    WasmVM::index_t tagImportIdx = 0;
+    int droppedCount = 0;
+    for (const auto& imp : m.imports) {
+        if (std::holds_alternative<WasmVM::TagType>(imp.desc)) {
+            WasmVM::index_t thisIdx = tagImportIdx++;
+            const bool keep =
+                isRuntimeImport(imp, ctx.opts) || referenced.count(thisIdx) > 0;
+            if (keep) {
+                tagRemap.push_back(newTagImportIdx++);
+                kept.push_back(imp);
+            } else {
+                tagRemap.push_back(0); // never referenced, so never read
+                ++droppedCount;
+            }
+        } else {
+            kept.push_back(imp);
+        }
+    }
+
+    if (droppedCount == 0) return;
+
+    const WasmVM::index_t oldTagImportCount = (WasmVM::index_t)tagRemap.size();
+    const WasmVM::index_t newTagImportCount = newTagImportIdx;
+    auto remapTag = [&](WasmVM::index_t old) -> WasmVM::index_t {
+        if (old < tagRemap.size()) return tagRemap[old];
+        return newTagImportCount + (old - oldTagImportCount);
+    };
+
+    forEachTagRef(m, [&](WasmVM::index_t& idx) { idx = remapTag(idx); });
+
+    m.imports = std::move(kept);
 }
 
 void collectConstInstrFuncRefs(const WasmVM::ConstInstr& c,
@@ -317,16 +430,44 @@ void pruneUnreferencedGlobalImports(LinkContext& ctx) {
 void pruneUnreferencedImports(LinkContext& ctx) {
     // Independent index spaces; order doesn't matter.
     pruneUnreferencedGlobalImports(ctx);
+    pruneUnreferencedTagImports(ctx);
     pruneUnreferencedFunctionImports(ctx);
+}
+
+void checkGlobalImportsBeforeCrt0(LinkContext& ctx) {
+    // Drop the global imports nothing references (a declared-but-unused
+    // `extern` object, C 6.9p5), then report every remaining one that is not
+    // a runtime contract: nothing defines it.
+    pruneUnreferencedGlobalImports(ctx);
+    for (const auto& imp : ctx.output.imports) {
+        if (!std::holds_alternative<WasmVM::GlobalType>(imp.desc)) continue;
+        if (isRuntimeImport(imp, ctx.opts)) continue;
+        std::string msg = "undefined reference to '" + imp.module + "." + imp.name + "'";
+        msg += "\n  note: define the object, or link an archive that exports it";
+        ctx.error(std::move(msg));
+    }
+}
+
+void stripLinkOnlyExports(LinkContext& ctx) {
+    if (ctx.linkOnlyExports.empty()) return;
+    auto& exports = ctx.output.exports;
+    exports.erase(
+        std::remove_if(exports.begin(), exports.end(),
+            [&](const WasmVM::WasmExport& ex) {
+                return ctx.linkOnlyExports.count(ex.name) > 0;
+            }),
+        exports.end());
 }
 
 void resolveImports(LinkContext& ctx) {
     auto& m = ctx.output;
 
-    // Resolve cross-module data globals first (independent global index space;
-    // order vs. function resolution doesn't matter). Done before the function
-    // logic's early-return so it runs even when no function imports resolve.
+    // Resolve cross-module data globals and tags first (each an independent
+    // index space; order vs. function resolution doesn't matter). Done before
+    // the function logic's early-return so they run even when no function
+    // imports resolve.
     resolveGlobalImports(ctx);
+    resolveTagImports(ctx);
 
     // Build a name → (kind, index) export table.
     struct ExportEntry {

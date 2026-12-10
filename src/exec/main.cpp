@@ -4,11 +4,17 @@
 #include <string>
 #include <fstream>
 #include <optional>
+#include <map>
 #include <cstdlib>
 #include <algorithm>
 #include <filesystem>
 
 #include <WasmVM.hpp>
+#include <WasmVM/opt.hpp>
+
+#ifndef WVMCC_DEFAULT_OPT_LEVEL
+#error "WVMCC_DEFAULT_OPT_LEVEL (O0, Os or O2) is set by CMakeLists.txt"
+#endif
 #include "../pp/Preprocessor.hpp"
 #include "../parser/Lexer.hpp"
 #include "../parser/ASTPrinter.hpp"
@@ -16,6 +22,8 @@
 #include "../parser/Parser.hpp"
 #include "../parser/Semantic.hpp"
 #include "../codegen/ModuleCodegen.hpp"
+#include "../opt/PassManager.hpp"
+#include "../codegen/ObjectOptimizer.hpp"
 #include "../codegen/RelocSection.hpp"
 #include "../link/Linker.hpp"
 #include "../link/ArchiveReader.hpp"
@@ -28,7 +36,8 @@
 
 static bool write_module_to_file(const WasmVM::WasmModule& module,
                                  const std::string& path,
-                                 const wvmcc::codegen::ModuleCodegen* cg = nullptr) {
+                                 const wvmcc::codegen::ModuleCodegen* cg = nullptr,
+                                 const std::vector<wvmcc::link::SignatureRecord>* linkedSignatures = nullptr) {
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) {
         std::cerr << "error: cannot open output file: " << path << std::endl;
@@ -38,9 +47,57 @@ static bool write_module_to_file(const WasmVM::WasmModule& module,
     // M2-E: append linking / reloc.CODE custom sections in linkable mode.
     if (cg && cg->getCompileMode() == wvmcc::codegen::CompileMode::Linkable) {
         wvmcc::codegen::appendRelocSections(ofs, *cg);
+        wvmcc::codegen::appendLinkOnlyExportsSection(ofs, *cg);
+        wvmcc::codegen::appendDataAlignSection(ofs, *cg);
+        wvmcc::codegen::appendFramesSection(ofs, *cg);   // #344
     }
+    // The signatures section goes in every kind of output -- object, freestanding module or
+    // linked module -- so a binding generator reads whichever it is given.
+    if (cg) wvmcc::codegen::appendSignaturesSection(ofs, cg->getSignatures());
+    if (linkedSignatures) wvmcc::codegen::appendSignaturesSection(ofs, *linkedSignatures);
     ofs.flush();
     return true;
+}
+
+// #339: the name section as it is written. -s / --strip-names leaves it out;
+// otherwise a module that is not a -c object is named after its output file,
+// without the extension (`a.wasm` -> `a`). An object has no module name.
+static void finishNames(WasmVM::WasmModule& module, const std::string& outFile,
+                        bool isObject, bool strip) {
+    if (strip) {
+        module.names = WasmVM::WasmNames{};
+        return;
+    }
+    if (!isObject) module.names.module = std::filesystem::path(outFile).stem().string();
+}
+
+// #309: the -v code-size report, written to stderr once `outPath` is on disk.
+// With `cg` (a single translation unit: -c, -ffreestanding) every defined
+// function gets a line; a linked module gets the total only, since it carries
+// no names for functions that are not exported. The byte count is the size of
+// the output file, so for -c it includes the reloc / linking sections.
+static void printCodeStats(const WasmVM::WasmModule& module,
+                           const std::string& outPath,
+                           const wvmcc::codegen::ModuleCodegen* cg) {
+    size_t totalInstrs = 0;
+    for (size_t i = 0; i < module.funcs.size(); ++i) {
+        const size_t n = module.funcs[i].body.size();
+        totalInstrs += n;
+        if (!cg) continue;
+        std::cerr << "stats: func[" << i << "]";
+        const auto& info = cg->getCodeFuncInfo();
+        auto it = info.find(i);
+        if (it != info.end() && !it->second.name.empty()) {
+            std::cerr << " " << it->second.name;
+        }
+        std::cerr << ": " << n << " instrs\n";
+    }
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(outPath, ec);
+    std::cerr << "stats: total: " << module.funcs.size() << " functions, "
+              << totalInstrs << " instrs, ";
+    if (ec) std::cerr << "? bytes\n";
+    else std::cerr << bytes << " bytes\n";
 }
 
 struct CommandLineArgs {
@@ -55,12 +112,20 @@ struct CommandLineArgs {
     std::optional<std::string> sysrootFlag;      // --sysroot=<path>
     std::string mapPath;                         // --map=<path>
     std::vector<std::string> importModules;      // --import-module=<a,b>
+    std::map<uint32_t, uint64_t> maxMemoryPages; // --max-memory=<memidx>:<pages>
+    std::vector<std::pair<bool, std::string>> macroDefs; // -D/-U in order ({isDefine, text})
     bool dumpAst = false;
     bool preprocessOnly = false; // -E
     bool compileOnly = false;    // -c
     bool freestanding = false;   // -ffreestanding
+    bool checkMemoryClaims = false; // --check-memory-claims (#333)
     bool noStdLib = false;       // -nostdlib
     bool verbose = false;        // -v
+    bool stripNames = false;     // -s, --strip-names (#339)
+    // -O0 / -Os / -O2, the last one given wins (#310, optimizations#10). The
+    // default is the build's WVMCC_DEFAULT_OPT_LEVEL (CMakeLists.txt).
+    WasmVM::Opt::Level optLevel = WasmVM::Opt::Level::WVMCC_DEFAULT_OPT_LEVEL;
+    bool optimize() const { return optLevel != WasmVM::Opt::Level::O0; }
 };
 
 void showHelp() {
@@ -70,17 +135,34 @@ void showHelp() {
                  "  -o <file>       Write output wasm to <file> (default: a.wasm)\n"
                  "  -c              Compile only — emit a linkable .wasm object, no link\n"
                  "  -E              Run preprocessor only and write output to stdout\n"
+                 "  -D<name>[=<value>]  Define a macro before the first line (`-D <spec>` ok;\n"
+                 "                  no value means 1; `-D'F(x)=…'` defines a function-like macro)\n"
+                 "  -U<name>        Undefine a macro (also: -U <name>); -D/-U apply in order\n"
                  "  -I <path>       Add header search path (can repeat; attached `-I<path>` ok)\n"
                  "  -isystem <dir>  Add system header search path (between -I and sysroot)\n"
                  "  -L <dir>        Add archive search path for -l\n"
                  "  -l<name>        Link `lib<name>.a` from -L or <sysroot>/lib (multiple ok)\n"
                  "  -nostdlib       Skip default libc linking and crt0 injection\n"
                  "  -ffreestanding  Emit a self-contained module (no linker step)\n"
-                 "  -v              Verbose mode (link phase boundaries to stderr)\n"
+                 "  -O0             Do not optimize: no AST passes and no wasm optimizer\n"
+                 "  -Os             Optimize for size: AST passes, wasm optimizer at Os\n"
+                 "  -O2             Optimize for speed: AST passes, wasm optimizer at O2\n"
+                 "                  (the default; the last -O option given wins)\n"
+                 "  -v              Verbose mode (link phase boundaries and code-size\n"
+                 "                  statistics to stderr)\n"
+                 "  -s, --strip-names  Leave out the name section (function, local,\n"
+                 "                  global, memory, tag and data names), written by default\n"
                  "  --map=<path>    Write a linker map file describing the linked binary\n"
                  "  --import-module=<a,b>  Accept imports from these host modules as\n"
                  "                  satisfied at instantiation (repeatable, comma-separated;\n"
                  "                  in addition to the built-in sys_proc, sys_fs)\n"
+                 "  --max-memory=<memidx>:<pages>  Declare a maximum size for linear\n"
+                 "                  memory <memidx> (0..14), in 64 KiB pages; memory.grow\n"
+                 "                  past it returns -1. Repeatable, one per memory; memories\n"
+                 "                  without one have no maximum. Not valid with -c\n"
+                 "  --check-memory-claims  Trap when a pointer to a wvmcc_memspace(N)\n"
+                 "                  struct or union does not point into memory N (debug aid;\n"
+                 "                  off by default, which emits no check)\n"
                  "  --sysroot=<dir> Override sysroot path (also: --sysroot <dir>)\n"
                  "                  Resolved in order: --sysroot > WVMCC_SYSROOT >\n"
                  "                  dirname(argv[0])/../share/wvmcc\n"
@@ -113,12 +195,6 @@ bool parseOutputPath(int& i, int argc, char** argv, std::string& outPath) {
         return true;
     }
     return false;
-}
-
-void parseInputPath(const std::string& arg, std::vector<std::string>& inputPaths) {
-    if (arg.size() > 0 && arg[0] != '-') {
-        inputPaths.push_back(arg);
-    }
 }
 
 int parseCommandLine(int argc, char** argv, CommandLineArgs& args) {
@@ -154,6 +230,22 @@ int parseCommandLine(int argc, char** argv, CommandLineArgs& args) {
         }
         if (arg == "-v") {
             args.verbose = true;
+            continue;
+        }
+        if (arg == "-s" || arg == "--strip-names") {
+            args.stripNames = true;
+            continue;
+        }
+        if (arg == "-O0") {
+            args.optLevel = WasmVM::Opt::Level::O0;
+            continue;
+        }
+        if (arg == "-Os") {
+            args.optLevel = WasmVM::Opt::Level::Os;
+            continue;
+        }
+        if (arg == "-O2") {
+            args.optLevel = WasmVM::Opt::Level::O2;
             continue;
         }
         if (arg.rfind("--map=", 0) == 0) {
@@ -193,6 +285,59 @@ int parseCommandLine(int argc, char** argv, CommandLineArgs& args) {
                 }
                 continue;
             }
+        }
+        // #333: --check-memory-claims.
+        if (arg == "--check-memory-claims") {
+            args.checkMemoryClaims = true;
+            continue;
+        }
+        // #162: --max-memory=<memidx>:<pages>. Validated here; whether memory
+        // <memidx> exists, and whether its start-up size fits, is checked
+        // where the memories are defined (codegen or the linker's crt0).
+        if (arg.rfind("--max-memory=", 0) == 0) {
+            const std::string spec = arg.substr(std::string("--max-memory=").size());
+            const std::size_t colon = spec.find(':');
+            auto parseDec = [](const std::string& s, uint64_t limit) -> std::optional<uint64_t> {
+                if (s.empty() || s.size() > 20) return std::nullopt;
+                uint64_t v = 0;
+                for (char c : s) {
+                    if (c < '0' || c > '9') return std::nullopt;
+                    if (v > (limit - (uint64_t)(c - '0')) / 10) return std::nullopt;
+                    v = v * 10 + (uint64_t)(c - '0');
+                }
+                return v;
+            };
+            std::optional<uint64_t> idx, pages;
+            if (colon != std::string::npos) {
+                idx = parseDec(spec.substr(0, colon), 14);
+                // A 64-bit memory's limits are at most 2^48 pages.
+                pages = parseDec(spec.substr(colon + 1), (uint64_t)1 << 48);
+            }
+            if (!idx || !pages) {
+                std::cerr << "error: " << arg << ": expected --max-memory=<memidx>:<pages>"
+                             " with <memidx> in 0..14 and <pages> at most 2^48\n";
+                return 2;
+            }
+            if (!args.maxMemoryPages.emplace((uint32_t)*idx, *pages).second) {
+                std::cerr << "error: " << arg << ": memory " << *idx
+                          << " was already given a maximum\n";
+                return 2;
+            }
+            continue;
+        }
+        // -D<spec> / -D <spec> / -U<name> / -U <name>: kept in order, since
+        // `-DX -UX` and `-UX -DX` mean different things.
+        if (arg == "-D" || arg == "-U") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: " << arg << " requires a macro name\n";
+                return 2;
+            }
+            args.macroDefs.push_back({arg == "-D", argv[++i]});
+            continue;
+        }
+        if (arg.rfind("-D", 0) == 0 || arg.rfind("-U", 0) == 0) {
+            args.macroDefs.push_back({arg[1] == 'D', arg.substr(2)});
+            continue;
         }
         if (arg == "-o") {
             if (!parseOutputPath(i, argc, argv, args.outPath)) {
@@ -249,9 +394,33 @@ int parseCommandLine(int argc, char** argv, CommandLineArgs& args) {
             args.sysrootFlag = arg.substr(std::string("--sysroot=").size());
             continue;
         }
-        parseInputPath(arg, args.inputPaths);
+        // Anything else starting with `-` is an option this driver does not
+        // know. It used to be dropped on the floor, so `-DFOO=1` compiled
+        // clean with FOO undefined (#129); now it is an error, like any
+        // other compiler.
+        if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "error: unknown option '" << arg << "'\n";
+            return 2;
+        }
+        if (!arg.empty()) args.inputPaths.push_back(arg);
     }
     return -1;
+}
+
+// Everything a Preprocessor takes from the command line: search paths, the
+// sysroot, hosted vs freestanding (-ffreestanding, #172), and the -D/-U list.
+// One place, because three sites open a preprocessor and the -D list has to
+// reach all of them.
+void configurePreprocessor(wvmcc::Preprocessor& pp, const CommandLineArgs& args,
+                           const std::optional<std::string>& sysroot) {
+    for (const auto& p : args.includePaths) pp.addIncludePath(p);
+    for (const auto& p : args.systemIncludePaths) pp.addSystemIncludePath(p);
+    if (sysroot) pp.setSysroot(*sysroot);
+    pp.setHosted(!args.freestanding);
+    for (const auto& [isDefine, text] : args.macroDefs) {
+        if (isDefine) pp.addCommandLineDefine(text);
+        else          pp.addCommandLineUndef(text);
+    }
 }
 
 // Classify a command-line input by extension. `.c` (and `.i`, a preprocessed
@@ -355,11 +524,33 @@ bool hasError(const std::vector<wvmcc::Diagnostic>& diagnostics) {
     return false;
 }
 
+// #255: the parser's enumeration constants, with the values the semantic
+// pass recomputed for file-scope ones (see Semantic::fileScopeEnumValues).
+static std::unordered_map<std::string, long long> enumConstantsFor(
+        const wvmcc::parser::Parser& parser, const wvmcc::parser::Semantic& sem) {
+    auto values = parser.getEnumConstants();
+    for (const auto& [name, value] : sem.fileScopeEnumValues()) {
+        auto it = values.find(name);
+        if (it != values.end()) it->second = value;
+    }
+    return values;
+}
+
 // Run semantic analysis and report whether codegen may proceed. Sema appends
 // into the parser's diagnostic list, whose earlier entries the caller already
 // printed — so print only the entries sema adds. #27: any sema Error gates
 // codegen even when sem.run() itself reports success; lowering a known-broken
 // TU only yields cascading secondary diagnostics.
+// #310: the AST passes run after Semantic has accepted the translation unit
+// and before codegen, unless -O0 was given. They are the same at -Os and -O2
+// (optimizations#10).
+static void runAstPasses(wvmcc::parser::TranslationUnit& tu, const CommandLineArgs& args) {
+    if (!args.optimize()) return;
+    wvmcc::opt::PassManager pm;
+    wvmcc::opt::addDefaultPasses(pm);
+    pm.run(tu);
+}
+
 static bool runSemantic(wvmcc::parser::Semantic& sem,
                         wvmcc::parser::Parser& parser,
                         const std::string& path,
@@ -465,6 +656,16 @@ struct CompileResult {
     // LANG-6.6-06: address-constant pointers baked into data segments.
     std::vector<wvmcc::link::DataSegPtrSite> dataSegDataRelocs;
     std::vector<wvmcc::link::DataSegPtrSite> dataSegFuncPtrRelocs;
+    // #152: exports that exist only for symbol resolution.
+    std::vector<std::string> linkOnlyExports;
+    // #169: largest static-data alignment, as `wvmcc.data-align` would carry it.
+    uint64_t dataAlign = 8;
+    // #220: addresses of objects other TUs define, as reloc.DATASYM carries them.
+    std::vector<wvmcc::link::DataSegSymSite> dataSegSymRelocs;
+    // wvmcc#344: the TU's shadow-stack frames, as wvmcc.frames carries them.
+    std::vector<wvmcc::link::FrameRecord> frames;
+    // The TU's described functions, as wvmcc.signatures carries them.
+    std::vector<wvmcc::link::SignatureRecord> signatures;
 };
 
 // Compile a single source TU (preprocess → parse → semantic → codegen) into a
@@ -478,9 +679,7 @@ static CompileResult compileSource(const std::string& path,
     CompileResult result;
 
     wvmcc::Preprocessor pp;
-    for (const auto& p : args.includePaths) pp.addIncludePath(p);
-    for (const auto& p : args.systemIncludePaths) pp.addSystemIncludePath(p);
-    if (sysroot) pp.setSysroot(*sysroot);
+    configurePreprocessor(pp, args, sysroot);
 
     if (!pp.open(path)) {
         std::cerr << "preprocess error: failed to open input: " << path << std::endl;
@@ -497,12 +696,15 @@ static CompileResult compileSource(const std::string& path,
     }
 
     wvmcc::parser::Semantic sem(tu, false);
+    sem.setFreestanding(freestanding);   // #317
     if (!runSemantic(sem, parser, path, pp.sourceManager())) {
         return result;
     }
+    runAstPasses(*tu, args);
 
     wvmcc::codegen::ModuleCodegen codegen(sem);
-    codegen.setEnumConstants(parser.getEnumConstants());
+    codegen.setEnumConstants(enumConstantsFor(parser, sem));
+    codegen.setCheckMemoryClaims(args.checkMemoryClaims);   // #333
     if (freestanding) {
         codegen.setCompileMode(wvmcc::codegen::CompileMode::Freestanding);
     }
@@ -520,6 +722,16 @@ static CompileResult compileSource(const std::string& path,
         printValidationError(err->what(), result.module, &codegen, path,
                              &pp.sourceManager());
         return result;
+    }
+
+    // optimizations#13: a TU linked straight from source is optimized on its
+    // own first, as `-c` would, while its shadow-stack frames are still known
+    // (the linked module carries none); its relocations follow.
+    if (!freestanding && args.optimize()) {
+        if (auto error = wvmcc::codegen::optimizeObject(result.module, codegen, args.optLevel)) {
+            std::cerr << "error: internal error: " << *error << "\n";
+            return result;
+        }
     }
 
     // M2-L8 / #79: copy the data-pointer and function-pointer reloc sites out
@@ -541,6 +753,20 @@ static CompileResult compileSource(const std::string& path,
         result.dataSegFuncPtrRelocs.push_back(
             {(uint32_t)rel.dataIndex, (uint32_t)rel.byteOffset});
     }
+    for (const auto& rel : codegen.getDataSegSymRelocs()) {
+        result.dataSegSymRelocs.push_back(
+            {(uint32_t)rel.dataIndex, (uint32_t)rel.byteOffset, rel.name});
+    }
+    // wvmcc#344: the frames, as optimizeObject left them.
+    for (const auto& [func, funcFrames] : codegen.getFrames()) {
+        for (const auto& frame : funcFrames) {
+            result.frames.push_back({(uint32_t)func, frame.framePointerLocal, frame.frameSize,
+                                     frame.objects});
+        }
+    }
+    result.linkOnlyExports = codegen.getLinkOnlyExports();
+    result.signatures = codegen.getSignatures();
+    if (codegen.getDataMaxAlign() > 8) result.dataAlign = codegen.getDataMaxAlign();
     result.ok = true;
     return result;
 }
@@ -578,9 +804,7 @@ int main(int argc, char** argv) {
         const std::string& input = args.inputPaths.front();
 
         wvmcc::Preprocessor pp;
-        for (const auto& p : args.includePaths) pp.addIncludePath(p);
-        for (const auto& p : args.systemIncludePaths) pp.addSystemIncludePath(p);
-        if (sysroot) pp.setSysroot(*sysroot);
+        configurePreprocessor(pp, args, sysroot);
         if (!pp.open(input)) {
             std::cerr << "preprocess error: failed to open input" << std::endl;
             return 1;
@@ -618,6 +842,23 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // #150: -c asks for a linkable object, -ffreestanding for a self-contained
+    // module with no link step. The branch below serves both and keys every
+    // decision on -ffreestanding, so given both it would drop -c silently.
+    if (args.compileOnly && args.freestanding) {
+        std::cerr << "error: -c cannot be used with -ffreestanding "
+                     "(-ffreestanding emits a self-contained module and has no "
+                     "link step)\n";
+        return 2;
+    }
+    // #162: an object's memories are imports; their limits are set when the
+    // link defines them, so a maximum given to -c would be silently dropped.
+    if (args.compileOnly && !args.maxMemoryPages.empty()) {
+        std::cerr << "error: --max-memory cannot be used with -c (memory limits "
+                     "are set when the program is linked; pass it to the link)\n";
+        return 2;
+    }
+
     // ---------------------------------------------------------------------
     // -ffreestanding / -c: emit one object per source straight to disk. These
     // are per-TU and never run the linker. With `-o`, only a single input is
@@ -640,9 +881,7 @@ int main(int argc, char** argv) {
         }
         for (const auto& input : args.inputPaths) {
             wvmcc::Preprocessor pp;
-            for (const auto& p : args.includePaths) pp.addIncludePath(p);
-            for (const auto& p : args.systemIncludePaths) pp.addSystemIncludePath(p);
-            if (sysroot) pp.setSysroot(*sysroot);
+            configurePreprocessor(pp, args, sysroot);
             if (!pp.open(input)) {
                 std::cerr << "preprocess error: failed to open input: " << input
                           << std::endl;
@@ -657,13 +896,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
             wvmcc::parser::Semantic sem(tu, false);
+            sem.setFreestanding(args.freestanding);   // #317
             if (!runSemantic(sem, parser, input, pp.sourceManager())) {
                 return 1;
             }
+            runAstPasses(*tu, args);
             wvmcc::codegen::ModuleCodegen codegen(sem);
-            codegen.setEnumConstants(parser.getEnumConstants());
+            codegen.setEnumConstants(enumConstantsFor(parser, sem));
+            codegen.setCheckMemoryClaims(args.checkMemoryClaims);   // #333
             if (args.freestanding) {
                 codegen.setCompileMode(wvmcc::codegen::CompileMode::Freestanding);
+                codegen.setMemoryMaxPages(args.maxMemoryPages);
             }
             auto module = codegen.generate(tu);
             const auto& codegenDiags = codegen.getDiagnostics();
@@ -678,6 +921,43 @@ int main(int argc, char** argv) {
                                      &pp.sourceManager());
                 return 1;
             }
+            // optimizations#5: a -ffreestanding module is final (it carries no
+            // reloc sections), so the wasm optimizer runs on it as the linker
+            // does on a linked one. Its exports are its interface, so they
+            // stay roots. Without main it has neither exports nor a start
+            // function, so dead-functions would remove every function: it is
+            // left out then. optimizations#6: a -c object is optimized too,
+            // with its relocations kept up to date (ObjectOptimizer.hpp).
+            if (args.compileOnly && args.optimize()) {
+                if (auto error = wvmcc::codegen::optimizeObject(module, codegen, args.optLevel)) {
+                    std::cerr << "error: internal error: " << *error << "\n";
+                    return 1;
+                }
+            }
+            if (args.freestanding && args.optimize()) {
+                WasmVM::Opt::Options options;
+                options.level = args.optLevel;
+                options.exports_are_roots = true;
+                options.remove_dead_functions = module.start.has_value();
+                // optimizations#13: mem[1] is the shadow stack.
+                if (auto error = wvmcc::codegen::declareShadowStack(module, codegen, options)) {
+                    std::cerr << "error: internal error: " << *error << "\n";
+                    return 1;
+                }
+                const WasmVM::Opt::Result result =
+                    WasmVM::Opt::optimize(module, options);
+                if (!result.ok) {
+                    std::cerr << "error: internal error: ";
+                    if (result.failed_pass.empty()) {
+                        std::cerr << "the module does not validate before optimization: ";
+                    } else {
+                        std::cerr << "optimizer pass '" << result.failed_pass
+                                  << "' produced an invalid module and was rolled back: ";
+                    }
+                    std::cerr << result.message << "\n";
+                    return 1;
+                }
+            }
             std::string outFile = args.outPath;
             if (outFile.empty()) {
                 size_t slash = input.find_last_of("/\\");
@@ -688,7 +968,9 @@ int main(int argc, char** argv) {
                         ? input.substr(0, dot) : input;
                 outFile = base + (args.freestanding ? ".wasm" : ".o");
             }
+            finishNames(module, outFile, /*isObject=*/!args.freestanding, args.stripNames);
             if (!write_module_to_file(module, outFile, &codegen)) return 1;
+            if (args.verbose) printCodeStats(module, outFile, &codegen);
         }
         return 0;
     }
@@ -702,8 +984,10 @@ int main(int argc, char** argv) {
     wvmcc::link::LinkOptions linkOpts;
     linkOpts.verbose = args.verbose;
     linkOpts.no_stdlib = args.noStdLib;
+    linkOpts.opt_level = args.optLevel;  // optimizations#5, #10: -O0 turns it off
     linkOpts.map_path = args.mapPath;
     linkOpts.import_modules = args.importModules;
+    linkOpts.max_memory_pages = args.maxMemoryPages;
     if (sysroot) linkOpts.sysroot = *sysroot;
 
     std::vector<wvmcc::link::LinkInput> linkInputs;
@@ -727,7 +1011,9 @@ int main(int argc, char** argv) {
         wvmcc::link::LinkInput::InMemoryModule mod{
             std::move(cr.module), input, std::move(cr.dataRelocs),
             std::move(cr.funcPtrRelocs), std::move(cr.dataSegDataRelocs),
-            std::move(cr.dataSegFuncPtrRelocs)};
+            std::move(cr.dataSegFuncPtrRelocs), std::move(cr.linkOnlyExports),
+            cr.dataAlign, std::move(cr.dataSegSymRelocs), std::move(cr.frames),
+            std::move(cr.signatures)};
         wvmcc::link::LinkInput in;
         in.source = std::move(mod);
         linkInputs.push_back(std::move(in));
@@ -800,6 +1086,8 @@ int main(int argc, char** argv) {
 
     // The linker output is the final binary — no reloc.CODE / linking
     // sections (M2-L8 strips them after applying), so pass nullptr for cg.
-    if (!write_module_to_file(linkResult.module, target, nullptr)) return 1;
+    finishNames(linkResult.module, target, /*isObject=*/false, args.stripNames);
+    if (!write_module_to_file(linkResult.module, target, nullptr, &linkResult.signatures)) return 1;
+    if (args.verbose) printCodeStats(linkResult.module, target, nullptr);
     return 0;
 }

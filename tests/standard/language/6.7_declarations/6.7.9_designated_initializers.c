@@ -8,6 +8,13 @@ struct S {
     int c;
 };
 
+/* #171: nested designators in file-scope (static storage) initializers. */
+struct In { int x, y; };
+struct Nest { int a; struct In in; int arr[4]; };
+static struct Nest fn = { .in.y = 20, .a = 10 };   /* member of a member */
+static struct Nest fa = { .arr[2] = 30, .a = 10 }; /* element of a member */
+static struct S fg[3] = { [1].b = 7 };             /* member of an element */
+
 int main(void) {
     int arr[6] = {[4] = 40, [1] = 10, [2] = 20}; /* out of order */
     if (arr[0] != 0 || arr[1] != 10 || arr[2] != 20) return 1;
@@ -29,6 +36,12 @@ int main(void) {
     /* Nested designators on a member of array-of-struct. */
     struct S grid[3] = {[1].b = 7};
     if (grid[1].b != 7 || grid[1].a != 0 || grid[0].a != 0 || grid[2].c != 0) return 7;
+
+    /* #171: the same nested forms at file scope. */
+    if (fn.a != 10 || fn.in.x != 0 || fn.in.y != 20) return 8;
+    if (fa.a != 10 || fa.arr[0] != 0 || fa.arr[1] != 0 || fa.arr[2] != 30 || fa.arr[3] != 0)
+        return 9;
+    if (fg[1].b != 7 || fg[1].a != 0 || fg[0].a != 0 || fg[2].c != 0) return 10;
 
     return 0;
 }

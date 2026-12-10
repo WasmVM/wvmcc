@@ -202,8 +202,43 @@ static int _utoa_min(unsigned long value, int digits, char *buf) {
     return total;
 }
 
+// Exact decimal digits of a finite double >= 2^64. Such a value is an
+// integer (its exponent leaves no fraction bits), equal to mant * 2^shift;
+// expand that in base-10^9 limbs by doubling, up to 29 bits at a time (a limb
+// < 2^30 shifted by 29 still fits in unsigned long), then print the limbs
+// MSB-first. DBL_MAX has 309 digits, i.e. 35 limbs. Returns the digit count.
+static int _utoa_big(double value, char *buf) {
+    unsigned long bits = _double_bits(value);
+    int shift = (int)((bits >> 52) & 0x7ffUL) - 1075;
+    unsigned long mant = (bits & 0xfffffffffffffUL) | (1UL << 52);
+    unsigned int limb[36];
+    int nl = 0;
+    while (mant != 0) {
+        limb[nl++] = (unsigned int)(mant % 1000000000UL);
+        mant /= 1000000000UL;
+    }
+    while (shift > 0) {
+        int k = shift > 29 ? 29 : shift;
+        unsigned long carry = 0;
+        for (int i = 0; i < nl; i++) {
+            unsigned long t = ((unsigned long)limb[i] << k) + carry;
+            limb[i] = (unsigned int)(t % 1000000000UL);
+            carry = t / 1000000000UL;
+        }
+        while (carry != 0) {
+            limb[nl++] = (unsigned int)(carry % 1000000000UL);
+            carry /= 1000000000UL;
+        }
+        shift -= k;
+    }
+    int n = _utoa_min(limb[nl - 1], 1, buf);
+    for (int i = nl - 2; i >= 0; i--) n += _utoa_min(limb[i], 9, buf + n);
+    return n;
+}
+
 // Format `[-]ddd.ddd` style with the given precision. Writes into `buf`,
-// returns length. Buf must hold at least ~64 bytes for typical values.
+// returns length. Buf must hold sign + 309 integer digits (DBL_MAX) + '.' +
+// 17 fractional digits.
 //
 // Algorithm: split into integer + fractional via floor and add 0.5 * 10^-prec
 // for round-to-nearest. For magnitudes where value * 10^prec exceeds the
@@ -216,11 +251,24 @@ static int _emit_fixed(double value, int prec, char *buf) {
     if (prec < 0) prec = 6;
     if (prec > 17) prec = 17; // double has < 17 significant decimal digits
 
+    // From 2^64 up the integral part no longer fits unsigned long; print it
+    // exactly. Such a value has no fractional part, so the digits after the
+    // point are all zero (#157).
+    if (value >= 18446744073709551616.0) {
+        if (neg) buf[n++] = '-';
+        n += _utoa_big(value, buf + n);
+        if (prec > 0) {
+            buf[n++] = '.';
+            for (int i = 0; i < prec; i++) buf[n++] = '0';
+        }
+        return n;
+    }
+
     // Round-to-nearest using half-away-from-zero. Add 0.5 * 10^-prec, then
     // truncate to integer parts.
     double rounded = value + 0.5 * _pow10(-prec);
     double int_part = 0.0;
-    // Manual floor via cast — works for |value| ≤ 2^63.
+    // Manual floor via cast — exact here, where |value| < 2^64.
     unsigned long ipart = (unsigned long)rounded;
     int_part = (double)ipart;
     double frac = (rounded - int_part);
@@ -256,40 +304,22 @@ static int _emit_exp(double value, int prec, char *buf, int upper) {
             while (value < 1.0)  { value = value * 10.0; exp10--; }
         }
     }
-    // value is now in [1, 10) (or 0). Format with prec fractional digits.
-    int body_len = _emit_fixed(value, prec, buf + n);
-    n += body_len;
+    // value is now in [1, 10) (or 0) and non-negative, so _emit_fixed writes
+    // no sign of its own: write it here (#159).
+    if (neg) buf[n++] = '-';
+    n += _emit_fixed(value, prec, buf + n);
 
-    // After rounding inside _emit_fixed, value could have rolled to 10.0 —
-    // e.g. 9.9999 with prec=3 rounds to 10.000. Detect by checking the
-    // first digit (post-sign); if it's '0' followed by some implausible
-    // shape we'd need to handle, but the common case is the leading digit
-    // moved from 9 to 1 and we need to bump exp10. Simpler: re-scan.
-    // Find the dot, count digits before it.
+    // Rounding inside _emit_fixed can carry the mantissa up to 10 — e.g.
+    // 9.9999 with prec=3 rounds to 10.000. Count the digits before the dot;
+    // if there is more than one, bump exp10 and re-render the mantissa scaled
+    // down by the extra digits (9.9999 -> 0.99999 -> "1.000") (#160).
     int dot = -1;
     for (int i = neg; i < n; i++) if (buf[i] == '.') { dot = i; break; }
     int int_digits = (dot >= 0 ? dot : n) - neg;
     if (int_digits > 1) {
-        // Roll: shift one digit right of dot.
-        // Easiest: re-render after dividing by 10^(int_digits - 1).
-        // For typical case int_digits == 2 (10.000 → 1.0000), bump exp10.
         exp10 += int_digits - 1;
-        // Re-render from value (which we still have post-iteration as the
-        // rolled mantissa). Reset and redo.
-        n = 0;
-        if (neg) buf[n++] = '-';
-        // Reduce the leading by chopping `int_digits - 1` digits.
-        // Easiest portable form: convert to integer of all digits, then
-        // place the dot one digit from the front. But we already have the
-        // string in buf — just re-pack.
-        // For simplicity: divide value by 10 until it's < 10 and redo.
-        double m = value;
-        while (m >= 10.0) m = m / 10.0;
-        n += _emit_fixed(m, prec, buf + n);
-        if (neg) {
-            // _emit_fixed will also stamp a '-' since m can stay positive;
-            // we already wrote one. Fix by skipping any extra '-' it added.
-        }
+        n = neg;
+        n += _emit_fixed(value / _pow10(int_digits - 1), prec, buf + n);
     }
 
     // Append "e±NN".
@@ -524,7 +554,8 @@ static int do_format(struct _OutCtx *o, const char *fmt, va_list ap) {
                    c == 'G' || c == 'a' || c == 'A') {
             double v = va_arg(ap, double);
             int upper = (c == 'F' || c == 'E' || c == 'G' || c == 'A');
-            char buf[80];
+            // %f of DBL_MAX: sign + 309 digits + '.' + 17 digits = 328.
+            char buf[352];
             int len;
 
             // Specials (nan/inf) — same output regardless of conversion.

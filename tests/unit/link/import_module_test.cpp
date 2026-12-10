@@ -32,7 +32,7 @@ namespace {
 WasmVM::WasmModule moduleImporting(bool call_it) {
     WasmVM::WasmModule m;
     WasmVM::FuncType voidToVoid; // () -> ()
-    m.types.push_back(voidToVoid);
+    m.types.push_back(WasmVM::SubType(voidToVoid));
 
     WasmVM::WasmImport imp;
     imp.module = "myhost";

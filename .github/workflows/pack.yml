@@ -15,12 +15,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The WasmVM release wvmcc is built and tested against. wvmcc requires v1.7 or
+# newer (the name section and the wasm optimizer in third_party/optimizations
+# need it); pinning keeps a WasmVM release from silently changing what CI
+# installs.
+env:
+  WASMVM_VERSION: v1.7
+
 jobs:
   package-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
+      with:
+        # third_party/optimizations (the wasm optimizer) is a submodule.
+        submodules: true
 
     - name: Install build tools
       run: |
@@ -31,6 +41,10 @@ jobs:
       uses: WasmVM/install-action@main
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
+        # Pinned: wvmcc requires v1.7+ (name section, wasm optimizer). Without this the
+        # action installs whatever is newest, so a WasmVM release could break
+        # master with no commit here. Bump deliberately.
+        version: ${{ env.WASMVM_VERSION }}
         dev: true
 
     - name: Configure CMake
@@ -63,6 +77,9 @@ jobs:
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
+      with:
+        # third_party/optimizations (the wasm optimizer) is a submodule.
+        submodules: true
 
     - name: Install build tools
       run: brew install ninja || true
@@ -71,6 +88,10 @@ jobs:
       uses: WasmVM/install-action@main
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
+        # Pinned: wvmcc requires v1.7+ (name section, wasm optimizer). Without this the
+        # action installs whatever is newest, so a WasmVM release could break
+        # master with no commit here. Bump deliberately.
+        version: ${{ env.WASMVM_VERSION }}
         dev: true
 
     - name: Configure CMake
@@ -112,10 +133,10 @@ jobs:
       with:
         name: linux
 
-    - name: Download latest released WasmVM .deb
+    - name: Download the pinned WasmVM .deb
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: gh release download --repo WasmVM/WasmVM --pattern 'wasmvm_*.deb'
+      run: gh release download "$WASMVM_VERSION" --repo WasmVM/WasmVM --pattern 'wasmvm_*.deb'
 
     - name: Install packages
       run: |

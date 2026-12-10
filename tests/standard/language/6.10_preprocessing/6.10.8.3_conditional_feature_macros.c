@@ -31,6 +31,7 @@ _Static_assert(__STDC_NO_THREADS__ == 1, "__STDC_NO_THREADS__ must be 1");
 _Static_assert(__STDC_NO_VLA__ == 1, "__STDC_NO_VLA__ must be 1");
 #else
 /* Macro absent: variable length arrays and variably modified types must
- * be supported (a VLA parameter declaration is a variably modified type). */
-void vla_user(int n, int a[n]);
+ * be supported (the parameter's adjusted type, `int (*)[n]`, is variably
+ * modified). */
+void vla_user(int n, int a[n][n]);
 #endif

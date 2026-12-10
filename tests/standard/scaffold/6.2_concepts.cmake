@@ -25,7 +25,7 @@ add_standard_static_assert(lang-6.2.5-03 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.
 add_standard_static_assert(lang-6.2.5-04 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_signed_char_storage_int_range.c supported)
 add_standard_static_assert(lang-6.2.5-05 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_standard_signed_integer_sizes.c supported)
 add_standard_run_test(lang-6.2.5-07 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_unsigned_wraps_modulo.c supported)
-add_standard_static_assert(lang-6.2.5-08 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_real_floating_value_sets.c by-design)
+add_standard_run_test(lang-6.2.5-08 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_real_floating_value_sets.c by-design)
 add_standard_static_assert(lang-6.2.5-10 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_three_char_types.c supported)
 add_standard_static_assert(lang-6.2.5-11 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_enum_constants_and_type.c supported)
 add_standard_compile_fail(lang-6.2.5-12 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.5_sizeof_void_rejected.c supported)
@@ -49,11 +49,8 @@ add_standard_static_assert(lang-6.2.8-02 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.
 add_standard_static_assert(lang-6.2.8-03 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.8_alignas_stricter_alignment.c supported)
 add_standard_static_assert(lang-6.2.8-04 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.8_extended_overalignment.c supported)
 
-# Multi-object user-TU linking now works (#84): lang-6.2.2-03 (object external
-# linkage) is registered above and passes. The remaining two cross-TU rows link
-# fine but are blocked on pre-existing *codegen* gaps (not linking):
-#   lang-6.2.2-01  — address-of a file-scope `static` object miscompiles
-#                    (`func[1]: empty validate value stack` at -c on its own TU).
-#   lang-6.2.7-01  — struct-by-value parameter/return miscompiles even single-TU
-#                    (mk()/sum() return wrong values; the by-value arg case
-#                    produces an invalid module). Register once codegen is fixed.
+# The other two cross-TU rows were held back on codegen gaps (a file-scope
+# `static` object's address; struct-by-value parameters/returns, #135) that
+# have since been fixed.
+add_standard_run_test2(lang-6.2.2-01 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.2_static_internal_linkage.c ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.2_static_internal_linkage_aux.c supported)
+add_standard_run_test2(lang-6.2.7-01 ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.7_compatible_cross_tu.c ${CMAKE_CURRENT_SOURCE_DIR}/language/6.2_concepts/6.2.7_compatible_cross_tu_aux.c supported)

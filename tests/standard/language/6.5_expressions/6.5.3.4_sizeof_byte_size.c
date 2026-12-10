@@ -26,3 +26,21 @@ _Static_assert(sizeof(struct S) >= sizeof(char) + sizeof(int),
                "struct size covers its members");
 _Static_assert(sizeof(struct S) % _Alignof(struct S) == 0,
                "struct size is a multiple of its alignment");
+
+/* `sizeof unary-expression`: when the `(` does not open a type name, it opens
+ * a parenthesized expression, which is a primary-expression and so takes the
+ * postfix operators that follow it (6.5.2). The operand of `sizeof (*pa)[0]`
+ * is therefore the element `(*pa)[0]`, not the array `*pa` with a stray `[0]`
+ * left over — which is what the parser produced before it applied the
+ * suffixes (found with #140). */
+static int (*pa)[2];
+struct P { char c; long m; };
+static struct P sp;
+static struct P *pp;
+_Static_assert(sizeof (*pa)[0] == sizeof(int), "postfix [] binds to the operand");
+_Static_assert(sizeof (sp).m == sizeof(long), "postfix . binds to the operand");
+_Static_assert(sizeof (pp)->m == sizeof(long), "postfix -> binds to the operand");
+/* The parentheses admit a full expression, comma included. */
+_Static_assert(sizeof (1, 2L) == sizeof(long), "comma operand: type of the right side");
+/* A binary operator after the `)` is outside the operand: (sizeof (c)) + 1. */
+_Static_assert(sizeof (sp.c) + 1 == 2, "binary + is not part of the operand");

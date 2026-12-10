@@ -32,7 +32,7 @@ WasmVM::WasmModule linkableModule(const char* exportName) {
     WasmVM::WasmModule m;
     WasmVM::FuncType ft;
     ft.results.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft);
+    m.types.push_back(WasmVM::SubType(ft));
 
     const auto memImport = [&](const char* name) {
         WasmVM::WasmImport imp;
@@ -82,6 +82,9 @@ wvmcc::link::LinkResult linkOne(const WasmVM::WasmModule& m, bool noStdlib) {
     inputs.push_back(std::move(in));
     LinkOptions opts;
     opts.no_stdlib = noStdlib;
+    // What is checked here is crt0's output. The wasm optimizer would remove
+    // the stack-pointer and heap-base globals this module never reads.
+    opts.opt_level = WasmVM::Opt::Level::O0;
     return link(std::move(inputs), opts);
 }
 

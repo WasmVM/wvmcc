@@ -1,6 +1,7 @@
 // Issue #40: ModuleCodegen auto-injects sys_proc imports and emits a start
 // wrapper for `main`. This test compiles small programs and checks the resulting
 // WasmModule structure (imports, start, exports, validation).
+#include <cstdint>
 #include <iostream>
 #include <fstream>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include "parser/Parser.hpp"
 #include "parser/Semantic.hpp"
 #include "codegen/ModuleCodegen.hpp"
+#include "instr_check.hpp"
 
 using namespace wvmcc;
 using namespace wvmcc::parser;
@@ -90,7 +92,7 @@ static int test_main_void() {
     if (!foundMain) { std::cerr << "no main export\n"; return 33; }
     // The wrapper itself: type should be () -> ().
     const auto& wrapperFunc = m.funcs.back();
-    const auto& wrapperType = m.types[wrapperFunc.typeidx];
+    const auto& wrapperType = m.types[wrapperFunc.typeidx].func();
     if (!wrapperType.params.empty()) return 40;
     if (!wrapperType.results.empty()) return 41;
     if (auto err = WasmVM::module_validate(m)) {
@@ -108,20 +110,23 @@ static int test_main_argv_funcType() {
     auto mainIdx = m.imports.size();
     // Look up its FuncType — should be (i32, i64) -> i32.
     const auto& mainFunc = m.funcs[0];
-    const auto& mainType = m.types[mainFunc.typeidx];
+    const auto& mainType = m.types[mainFunc.typeidx].func();
     if (mainType.params.size() != 2) {
         std::cerr << "main params=" << mainType.params.size() << "\n"; return 3;
     }
     if (mainType.params[0] != WasmVM::ValueType::i32) return 4;
     if (mainType.params[1] != WasmVM::ValueType::i64) return 5;
     if (mainType.results.size() != 1 || mainType.results[0] != WasmVM::ValueType::i32) return 6;
-    // Wrapper has 5 locals (argc:i32, i:i32, len:i32, argv_base:i64, sp_save:i64)
+    // Wrapper has 6 locals (argc:i32, i:i32, len:i32, argv_base:i64, end:i64,
+    // str:i64): #300 lays argv out upward and reserves each end first.
     const auto& wrapperFunc = m.funcs.back();
-    if (wrapperFunc.locals.size() != 5) {
+    if (wrapperFunc.locals.size() != 6) {
         std::cerr << "wrapper locals=" << wrapperFunc.locals.size() << "\n"; return 7;
     }
     if (wrapperFunc.locals[0] != WasmVM::ValueType::i32) return 8;
     if (wrapperFunc.locals[3] != WasmVM::ValueType::i64) return 9;
+    if (wrapperFunc.locals[4] != WasmVM::ValueType::i64) return 11;
+    if (wrapperFunc.locals[5] != WasmVM::ValueType::i64) return 12;
     if (auto err = WasmVM::module_validate(m)) {
         std::cerr << "validation: " << err->what() << "\n"; return 10;
     }
@@ -149,6 +154,38 @@ static int test_user_extern_after_sys_proc() {
     return 0;
 }
 
+// #298: the grow helper refuses an end past 2^60, the first offset a tagged
+// pointer cannot name, so SP stays below it and SP + n cannot wrap. A run
+// cannot tell this cap apart (a maximum, or the engine, refuses such a grow
+// too), so the helper's body is checked: it starts
+//   local.get 0; i64.const 2^60; i64.gt_u; if; unreachable; end
+static int test_stack_grow_limit() {
+    using namespace instrcheck;
+    namespace Op = WasmVM::Opcode;
+    auto m = compile("int main(void) { volatile int x = 1; int *p = (int *)&x; return *p - 1; }\n",
+                     "temp_start_wrapper_stack_grow.c");
+    int found = 0;
+    for (const auto& f : m.funcs) {
+        const auto& b = f.body;
+        if (b.size() < 6) continue;
+        auto arg = asOneIdx(b[0], Op::Local_get);
+        auto lim = asI64Const(b[1]);
+        if (!arg || arg->index != 0 || !lim || !is(b[2], Op::I64_gt_u) ||
+            !is(b[3], Op::If) || !is(b[4], Op::Unreachable)) continue;
+        // The only other function here, main, does not start this way.
+        ++found;
+        if ((uint64_t)lim->value != ((uint64_t)1 << 60)) {
+            std::cerr << "grow helper limit is " << (uint64_t)lim->value << ", expected 2^60\n";
+            return 1;
+        }
+    }
+    if (found != 1) {
+        std::cerr << "expected one grow helper, found " << found << "\n";
+        return 2;
+    }
+    return 0;
+}
+
 #define RUN(fn) do { int r = fn(); if (r) { std::cerr << #fn " failed (" << r << ")\n"; return r; } std::cout << #fn " passed\n"; } while (0)
 
 int main() {
@@ -156,6 +193,7 @@ int main() {
     RUN(test_main_void);
     RUN(test_main_argv_funcType);
     RUN(test_user_extern_after_sys_proc);
+    RUN(test_stack_grow_limit);
     std::cout << "start_wrapper_test passed\n";
     return 0;
 }

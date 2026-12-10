@@ -2,21 +2,17 @@
 #ifndef _WVMCC_STDDEF_H
 #define _WVMCC_STDDEF_H
 
-// NOTE: must be #define, not typedef — wvmcc's codegen has a known
-// gap where typedef-name resolution doesn't propagate to the WasmVM
-// value-type mapping, so `typedef unsigned long size_t;` ends up
-// sizing `size_t` as i32 rather than i64. Same story for ptrdiff_t.
-#define size_t    unsigned long   // wasm64: 8 bytes (matches sizeof(void*))
-#define ptrdiff_t long
-#define wchar_t   int             // placeholder — wvmcc has no wide-char support
+// Types, as 7.19p2 requires, not macros: a block-scope object may then be
+// named size_t, ptrdiff_t or wchar_t (7.1.3 reserves them only at file scope).
+typedef unsigned long size_t;     // wasm64: 8 bytes (matches sizeof(void*))
+typedef long ptrdiff_t;
+typedef int wchar_t;              // placeholder — wvmcc has no wide-char support
 
 #define NULL ((void*)0)
 
 // max_align_t: a type whose alignment is the greatest fundamental alignment
 // (6.2.8, 7.19). Per docs/spec.md that is 8 (both `long long` and `long double`
-// — which aliases `double` — are 8-aligned). A typedef is safe here because
-// max_align_t is only ever used as a type-name in `_Alignof`, never as a scalar
-// lvalue that would hit the typedef→i32 value-type gap.
+// — which aliases `double` — are 8-aligned).
 typedef struct { long long __max_align_ll; long double __max_align_ld; } max_align_t;
 
 // `offsetof` yields a size_t integer *constant* (7.19), so it must be usable in

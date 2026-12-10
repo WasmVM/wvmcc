@@ -17,6 +17,10 @@ public:
     
     // Get the current top of the data segment
     size_t currentTop() const { return currentTop_; }
+
+    // #169: the largest alignment any allocation asked for. The linker keeps
+    // this TU's data at a multiple of it (the `wvmcc.data-align` section).
+    size_t maxAlign() const { return maxAlign_; }
     
     // Get all interned strings
     const std::vector<std::string>& getStringLiterals() const { return stringLiterals_; }
@@ -27,6 +31,8 @@ public:
 private:
     // Current top of the data segment
     size_t currentTop_ = 8; // Start after reserved null pointer sentinel
+
+    size_t maxAlign_ = 1;
     
     // String literals that have been interned
     std::vector<std::string> stringLiterals_;

@@ -153,6 +153,139 @@ static int test_function_macro() {
     return 0;
 }
 
+// Test: a function-like macro with an EMPTY parameter list (#126).
+// 6.10.3p10 allows `#define ZERO() 42`, and `ZERO()` supplies zero arguments,
+// so it must expand. Argument collection used to hand the arity check one
+// empty argument against zero parameters, so the invocation was left alone and
+// reached the parser as an undeclared identifier. The neighbouring forms it
+// must not disturb are here too: a one-parameter macro invoked as `F()` really
+// does get one empty argument, and a variadic macro invoked as `V()` gets an
+// empty __VA_ARGS__.
+static int test_empty_parameter_list_macro() {
+    using namespace wvmcc;
+    const std::string srcName = "temp_macro_empty_params.c";
+
+    {
+        std::ofstream ofs(srcName);
+        ofs << "#define ZERO() 42\n";
+        ofs << "#define NOTHING()\n";
+        ofs << "#define ONE(x) [x]\n";
+        ofs << "#define VAR(...) (__VA_ARGS__)\n";
+        ofs << "#define CALL() ZERO()\n";
+        ofs << "int a = ZERO();\n";
+        ofs << "int b = ZERO ();\n";      // whitespace before '(' still invokes
+        ofs << "int c = CALL();\n";       // expands through another macro
+        ofs << "NOTHING()\n";             // empty replacement list
+        ofs << "int d = 7 ONE() 8;\n";    // one empty argument -> []
+        ofs << "int e = 9 VAR() 10;\n";   // empty __VA_ARGS__ -> ()
+        ofs << "int f = ZERO;\n";         // no '(' -> not an invocation
+    }
+
+    std::vector<wvmcc::PPToken> tokens;
+    if (!preprocess_collect_tokens(srcName, tokens, "test_empty_parameter_list_macro"))
+        return 1;
+
+    std::string text;
+    for (const auto& t : tokens) {
+        if (t.kind == PPTokenKind::Whitespace) continue;
+        text += t.lexeme;
+        text += ' ';
+    }
+
+    struct { const char* needle; bool want; const char* why; } checks[] = {
+        {"int a = 42 ;",   true,  "ZERO() must expand"},
+        {"int b = 42 ;",   true,  "whitespace before '(' still invokes"},
+        {"int c = 42 ;",   true,  "an empty-parameter macro expands through another macro"},
+        {"int d = 7 [ ] 8 ;",  true, "ONE() still supplies one empty argument"},
+        {"int e = 9 ( ) 10 ;", true, "VAR() still supplies an empty __VA_ARGS__"},
+        {"int f = ZERO ;", true,  "a bare name without '(' is not an invocation"},
+        {"ZERO ( )",       false, "no invocation may be left unexpanded"},
+        {"CALL",           false, "CALL must not survive expansion"},
+        {"NOTHING",        false, "NOTHING must not survive expansion"},
+    };
+    int rc = 0;
+    for (const auto& c : checks) {
+        bool found = text.find(c.needle) != std::string::npos;
+        if (found != c.want) {
+            std::cerr << "test_empty_parameter_list_macro: " << c.why
+                      << " -- \"" << c.needle << "\" was "
+                      << (found ? "present" : "absent") << "\n";
+            rc = 2;
+        }
+    }
+    if (rc) std::cerr << "  output: " << text << "\n";
+    return rc;
+}
+
+// Test: an empty macro argument counts, wherever it sits (#127).
+// 6.10.3p11 lets an argument consist of zero preprocessing tokens, so
+// `TWO(1,)` supplies two arguments. Argument collection used to skip the
+// segment before the closing paren when it was empty and something had already
+// been collected, so only the *trailing* empty argument was lost: the arity
+// check saw one too few and left the invocation unexpanded, to surface later
+// as an undeclared identifier. Leading and middle empty arguments were fine,
+// because the comma that ended them had pushed them.
+static int test_empty_argument_positions() {
+    using namespace wvmcc;
+    const std::string srcName = "temp_macro_empty_args.c";
+
+    {
+        std::ofstream ofs(srcName);
+        ofs << "#define ONE(x) [x]\n";
+        ofs << "#define TWO(a,b) [a|b]\n";
+        ofs << "#define THREE(a,b,c) [a|b|c]\n";
+        ofs << "#define VAR(x,...) [x|__VA_ARGS__]\n";
+        ofs << "a TWO(1,) a\n";          // trailing empty
+        ofs << "b TWO(,2) b\n";          // leading empty
+        ofs << "c TWO(,) c\n";           // both empty
+        ofs << "d THREE(1,2,) d\n";      // trailing empty of three
+        ofs << "e THREE(1,,3) e\n";      // middle empty
+        ofs << "f THREE(1,,) f\n";       // middle and trailing empty
+        ofs << "g TWO(1, ) g\n";         // whitespace-only trailing argument
+        ofs << "h ONE() h\n";            // the whole list empty: one argument
+        ofs << "i VAR(1,) i\n";          // variadic trailing empty
+        ofs << "j TWO(1,2) j\n";         // nothing empty
+    }
+
+    std::vector<wvmcc::PPToken> tokens;
+    if (!preprocess_collect_tokens(srcName, tokens, "test_empty_argument_positions"))
+        return 1;
+
+    std::string text;
+    for (const auto& t : tokens) {
+        if (t.kind == PPTokenKind::Whitespace) continue;
+        text += t.lexeme;
+        text += ' ';
+    }
+
+    struct { const char* needle; bool want; const char* why; } checks[] = {
+        {"a [ 1 | ] a",     true,  "a trailing empty argument still counts"},
+        {"b [ | 2 ] b",     true,  "a leading empty argument still counts"},
+        {"c [ | ] c",       true,  "two empty arguments still count"},
+        {"d [ 1 | 2 | ] d", true,  "a trailing empty argument of three"},
+        {"e [ 1 | | 3 ] e", true,  "a middle empty argument still counts"},
+        {"f [ 1 | | ] f",   true,  "middle and trailing empty arguments"},
+        {"g [ 1 | ] g",     true,  "a whitespace-only argument is an empty one"},
+        {"h [ ] h",         true,  "an entirely empty list is one empty argument"},
+        {"i [ 1 | ] i",     true,  "a variadic trailing empty argument"},
+        {"j [ 1 | 2 ] j",   true,  "the ordinary case is unchanged"},
+        {"TWO (",           false, "no invocation may be left unexpanded"},
+        {"THREE (",         false, "no invocation may be left unexpanded"},
+    };
+    int rc = 0;
+    for (const auto& c : checks) {
+        bool found = text.find(c.needle) != std::string::npos;
+        if (found != c.want) {
+            std::cerr << "test_empty_argument_positions: " << c.why
+                      << " -- \"" << c.needle << "\" was "
+                      << (found ? "present" : "absent") << "\n";
+            rc = 2;
+        }
+    }
+    if (rc) std::cerr << "  output: " << text << "\n";
+    return rc;
+}
+
 // Test 5: Variadic function-like macro
 static int test_variadic_macro() {
     using namespace wvmcc;
@@ -709,6 +842,18 @@ int main() {
     result = test_macro_whitespace();
     if (result != 0) {
         std::cerr << "test_macro_whitespace failed with code " << result << "\n";
+        return result;
+    }
+
+    result = test_empty_parameter_list_macro();
+    if (result != 0) {
+        std::cerr << "test_empty_parameter_list_macro failed with code " << result << "\n";
+        return result;
+    }
+
+    result = test_empty_argument_positions();
+    if (result != 0) {
+        std::cerr << "test_empty_argument_positions failed with code " << result << "\n";
         return result;
     }
 

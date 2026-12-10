@@ -10,28 +10,63 @@
 # and caches the install prefix across pipelines (see the `default.before_script`
 # below). On a cache hit that step is skipped and the whole pipeline stays well
 # under the 5-minute budget.
+#
+# The apt toolchain is not installed per job: every job runs in the CI image
+# built from ci/Dockerfile (see `ci-image` and CI_IMAGE below), so a pipeline no
+# longer fails when the Ubuntu package mirrors are unreachable.
 
 stages:
+  - image
   - build
   - test
   - validate
 
 variables:
-  # Branch/tag of wasmvm/wasmvm to build against. Bump to invalidate the cache
-  # and pick up a newer WasmVM. (git clone --branch takes a ref name, not a SHA.)
-  WASMVM_REF: "master"
+  # Release TAG of wasmvm/wasmvm to build against — pinned, not master. A
+  # floating ref silently changes what this pipeline builds on every WasmVM
+  # push; the cache key includes WASMVM_REF, so bumping to a newer tag
+  # invalidates the WasmVM build cache automatically (no manual namespace bump
+  # needed). Both CIs pin a tag: this one and WASMVM_VERSION in
+  # .github/workflows/cmake-multi-platform.yml, both v1.7, the minimum wvmcc
+  # accepts (the name section, #339, and the wasm optimizer in
+  # third_party/optimizations need it).
+  # wvmcc's conformance rows also depend on v1.6's correctness fixes
+  # (f64.convert_i32_u's unsigned read, the saturating-truncation value) —
+  # against v1.5 alone five rows (6.5.15-unsigned-arm,
+  # 6.6-05-floating-folding, 6.7.9-01-static-runtime-conversion,
+  # 6.3.1.4-unsigned-sites, stdio-printf-float-large) fail.
+  # (git clone --branch takes a ref name, not a SHA.) FindWasmVM.cmake checks
+  # WASMVM_VERSION and the SubType API at configure time.
+  WASMVM_REF: "v1.7"
   WASMVM_PREFIX: "$CI_PROJECT_DIR/.wasmvm"
   DEBIAN_FRONTEND: "noninteractive"
   GIT_DEPTH: "0"
-  # Cache namespace — bump to discard caches built with an older WasmVM/toolchain.
-  # u2404 = ubuntu 24.04 / GCC 13. The "vm66f1db4" suffix forces a rebuild to pick
-  # up WasmVM master >= 66f1db4, which fixes an unspecified-argument-evaluation-
-  # order bug in its decoder: on x86-64 the locals run-length and ValueType reads
-  # were swapped, so every wvmcc module with a function-local failed validation
-  # with "invalid value type" (arm64 evaluated left-to-right and worked). This was
-  # NOT a GCC miscompile — GCC 13 also evaluates right-to-left; the cache simply
-  # held a WasmVM built before the source fix landed. Bump again to re-invalidate.
-  CACHE_NS: "u2404-vm66f1db4"
+  # third_party/optimizations (the wasm optimizer) is a submodule; its
+  # relative URL resolves to wasmvm/optimizations on this instance.
+  GIT_SUBMODULE_STRATEGY: "normal"
+  # Cache namespace — toolchain identity only (u2404 = ubuntu 24.04 / GCC 13).
+  # The WasmVM identity now comes from the pinned WASMVM_REF in each cache key,
+  # so this no longer needs manual bumps when WasmVM changes. Bump only to
+  # discard caches built with an older toolchain or OS image.
+  #
+  # History — why this used to carry a "vm<sha>" suffix: while WASMVM_REF
+  # floated on master, the suffix was a manual cache-invalidation device that
+  # tracked where WasmVM stood (vm4fa94ab after the v1.5 API reshuffle —
+  # SubType type-section entries, ValueType as a struct, RefType removed; then
+  # vm66f1db4 and vmb15bd2b as master moved on). Correction to the previously
+  # recorded narrative: 66f1db42 ("fix(decode): read multi-field stream values
+  # in a defined order") is an ANCESTOR of v1.5, so the decoder fix was already
+  # in v1.5 — "vm66f1db4 picked up the bug" was chronologically impossible; and
+  # b15bd2b3 is an f64.convert_i32_u fix (WasmVM #25), not a decoder change. The
+  # exact cause of each old bump is no longer recoverable; what matters is that
+  # a floating ref + manual suffixes were the problem, and pinning WASMVM_REF
+  # removes both.
+  CACHE_NS: "u2404"
+  # The CI image every job runs in, built from ci/Dockerfile by `ci-image`.
+  # Bump the tag whenever ci/Dockerfile changes: the rebuild then pushes a new
+  # tag instead of overwriting the one master's pipelines use.
+  CI_IMAGE_TAG: "u2404-1"
+  CI_IMAGE: "$CI_REGISTRY_IMAGE/ci:$CI_IMAGE_TAG"
 
 # Run on: MRs targeting master, and pushes to parser / master. The middle rule
 # suppresses the redundant branch pipeline while an MR for that branch is open,
@@ -49,7 +84,8 @@ default:
   # GCC 11 miscompile were actually unspecified-eval-order UB in WasmVM's decoder
   # (fixed upstream >= 66f1db4; see CACHE_NS above) — they reproduce on any
   # right-to-left ABI, GCC 11 and 13 alike. Keep 24.04 as the supported baseline.
-  image: ubuntu:24.04
+  # ci/Dockerfile is ubuntu:24.04 plus the apt toolchain.
+  image: $CI_IMAGE
   # The WasmVM install prefix is cached across pipelines, keyed on WASMVM_REF.
   # before_script rebuilds it on a cache miss, so the cache is purely a speedup
   # and never a correctness dependency.
@@ -58,9 +94,6 @@ default:
       paths:
         - .wasmvm/
   before_script:
-    - apt-get update
-    - apt-get install -y --no-install-recommends
-        gcc g++ cmake ninja-build binutils git ca-certificates
     # Build + install WasmVM only if the cached prefix is absent.
     - |
       if [ ! -x "$WASMVM_PREFIX/bin/readwasm" ]; then
@@ -83,8 +116,45 @@ default:
     - export PATH="$WASMVM_PREFIX/bin:$PATH"
     - export LD_LIBRARY_PATH="$WASMVM_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 
+# Builds ci/Dockerfile and pushes it as $CI_IMAGE to this project's registry.
+# Runs only when ci/Dockerfile changes; otherwise the existing tag is used.
+# kaniko needs no privileged runner. It authenticates with the job's own
+# registry credentials (CI_REGISTRY_USER / CI_REGISTRY_PASSWORD).
+# The project's container registry serves a Cloudflare Origin CA certificate, which no public
+# trust store includes, so kaniko is given that CA explicitly
+# (ci/cloudflare-origin-ca-rsa.pem, Cloudflare's published RSA origin root,
+# sha256 D3:C7:E8:5C:…:76:20). The runner's Docker daemon must trust it too, to
+# pull $CI_IMAGE: /etc/docker/certs.d/<registry host>/ca.crt on the host.
+ci-image:
+  stage: image
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  # Not the default before_script / cache: this job runs before the CI image
+  # (and WasmVM) exist.
+  before_script: []
+  cache: []
+  rules:
+    - changes:
+        - ci/Dockerfile
+  script:
+    - mkdir -p /kaniko/.docker
+    - printf '{"auths":{"%s":{"username":"%s","password":"%s"}}}'
+        "$CI_REGISTRY" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD"
+        > /kaniko/.docker/config.json
+    - /kaniko/executor
+        --context "$CI_PROJECT_DIR/ci"
+        --dockerfile "$CI_PROJECT_DIR/ci/Dockerfile"
+        --destination "$CI_IMAGE"
+        --registry-certificate "$CI_REGISTRY=$CI_PROJECT_DIR/ci/cloudflare-origin-ca-rsa.pem"
+
 build:
   stage: build
+  # Waits for ci-image when that job is in the pipeline (ci/Dockerfile changed),
+  # so the first pipeline after a tag bump never pulls an image not yet pushed.
+  needs:
+    - job: ci-image
+      optional: true
   # Fail fast instead of burning the runner if a compile ever hangs again.
   timeout: 25m
   # build/ is handed to later stages via `artifacts` (the reliable cross-stage
@@ -98,11 +168,14 @@ build:
       paths:
         - build/
   script:
-    # The unit tests recompile the heavy TUs (Parser/Preprocessor/codegen) once
-    # per test target — 660 objects total. At -O3 with unbounded parallelism GCC
-    # OOM-thrashes/stalls on a constrained runner, so build wvmcc at -O1 (keeping
-    # NDEBUG) and cap ninja to 2 jobs to bound peak memory. wvmcc only has to
-    # compile tiny test C programs, so its own -O level is irrelevant to runtime.
+    # Each heavy TU (Parser/Semantic/FunctionCodegen…) is compiled once into
+    # wvmcc_core and shared by the driver and the unit tests (#306), so the old
+    # per-test-target recompilation is gone. What still bounds this job is the
+    # peak memory of a single heavy TU: at -O3 with unbounded parallelism GCC
+    # OOM-thrashed/stalled on a constrained runner, so build wvmcc at -O1
+    # (keeping NDEBUG) and cap ninja to 2 jobs. Lifting either needs a measured
+    # run on the runner first. wvmcc only has to compile tiny test C programs,
+    # so its own -O level is irrelevant to runtime.
     - JOBS=$(nproc 2>/dev/null || echo 2); if [ "$JOBS" -gt 2 ]; then JOBS=2; fi
     - cmake -B build -G Ninja
         -DCMAKE_BUILD_TYPE=Release
@@ -118,16 +191,27 @@ build:
     expire_in: 1 day
     when: always
 
-# The `standard/` suite is an in-progress C17-conformance scaffold — ~half its
-# rows are intentionally-failing (status-partial/deferred) for unimplemented
-# features, so it is NOT a pass/fail gate. CI gates on the non-`standard`
-# host/unit regression suite, which is expected to be green.
-#
-#   test     — the host/unit tests (no wasm execution). The real gate; must pass.
+# ── Gating policy — CANONICAL STATEMENT (#305) ─────────────────────────────
+# Every registered test must pass EXCEPT the rows labelled status-partial and
+# status-deferred. Those two labels mark intentionally-incomplete C17 features
+# (partial) and rows unreachable until a deferred feature lands (deferred);
+# they are red by design. status-supported and status-by-design must be green
+# in every pipeline — this file (GitLab) AND GitHub Actions, which mirrors it:
+# .github/workflows/cmake-multi-platform.yml. The C17 conformance catalog is
+# complete (docs/standard/, language + libc); partial rows are exercised
+# informationally only — the test-standard-partial job below (allow_failure)
+# and locally via `ninja check-partial`. A partial row that now PASSES is a
+# promotion candidate: flip it to status-supported in
+# tests/standard/scaffold/*.cmake + docs/standard/.
+# ────────────────────────────────────────────────────────────────────────────
+#   test     — the real gate; must pass. The host/unit suite plus every
+#              conformance row not marked status-partial/deferred, including the
+#              wasm-executing ones (so it depends on the WasmVM that
+#              before_script builds).
 #   validate — re-validates the .wasm modules the build emitted (libc runtime).
-#              allow_failure until #85 is fixed: wvmcc emits invalid wasm on
-#              x86-64 Linux (works on arm64), so validate fails on an x86-64
-#              runner. Flip allow_failure off once #85 lands.
+#              Also a gate. It carried allow_failure while #85 was open (wvmcc
+#              emitted invalid wasm on x86-64); #85 closed 2026-06-22 with the
+#              cause in WasmVM, not wvmcc, and the cushion outlived it.
 
 test:
   stage: test
@@ -142,7 +226,7 @@ test:
   script:
     # Non-standard (host/unit) tests. ctest exits non-zero on any failure,
     # failing the job and the pipeline — a broken test can't slip by.
-    - ctest --test-dir build --label-exclude standard
+    - ctest --test-dir build --label-exclude 'status-(partial|deferred)'
         --output-on-failure --output-junit ctest-report.xml
   artifacts:
     reports:
@@ -151,17 +235,16 @@ test:
     when: always
 
 # status-partial conformance rows — the intentionally-incomplete C17 features.
-# INFORMATIONAL (allow_failure): never gates the pipeline. A row shows red here
-# for one of two reasons: (a) the feature is genuinely unimplemented (the expected
-# conformance signal), or (b) #85 — wvmcc emits invalid wasm on x86-64, so every
-# `run`/`stdout` row fails for infra reasons until #85 lands (the `static-assert`
-# / `compile-fail` rows still give real signal). A row that *unexpectedly passes*
+# INFORMATIONAL (allow_failure): never gates the pipeline. A red row here means
+# the feature is genuinely unimplemented — that is the expected conformance
+# signal, and now the only one. It used to have a second, infrastructural cause
+# (#85: wvmcc emitted invalid wasm on x86-64, failing every `run`/`stdout` row
+# regardless of the feature), which no longer applies. A row that *unexpectedly passes*
 # is a promotion candidate — flip it to `status-supported` in
 # tests/standard/scaffold/*.cmake + docs/standard/. Locally: `ninja check-partial`.
 #
-# The gate stays on the host/unit `test` job above. Once #85 is fixed, add a
-# gating `test-standard-supported` job (ctest -L status-supported, NO
-# allow_failure) — that suite is already 100% green locally (`ninja check-supported`).
+# The `status-supported` rows are no longer a separate job to be added later —
+# the `test` gate above covers them, so this job is only about the partial rows.
 test-standard-partial:
   stage: test
   needs: ["build"]
@@ -185,8 +268,6 @@ test-standard-partial:
 validate:
   stage: validate
   needs: ["build"]
-  # allow_failure until #85 is fixed: on x86-64 every emitted module is invalid.
-  allow_failure: true
   cache:
     - key: "wasmvm-$WASMVM_REF-$CACHE_NS"
       paths:

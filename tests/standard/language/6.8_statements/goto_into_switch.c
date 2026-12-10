@@ -1,7 +1,7 @@
-/* A goto into a switch body is legal C (6.8.6.1p1 — Duff's device) but is
- * not lowered by wvmcc: the case-segment lowering has no inward goto routing.
- * Documented limitation (catalog LANG-6.8.6.1-05 note); rejected with
- * "goto into a switch body is not supported" rather than misrouting. */
+/* A goto into a switch body (6.8.6.1p1). It is lowered since #275: the
+ * controlling expression is not evaluated and execution starts at the label,
+ * so this returns 0. (Before #275 it was rejected with "goto into a switch
+ * body is not supported".) */
 int main(void)
 {
     int x = 1;

@@ -52,6 +52,11 @@ using InitializerPtr = std::shared_ptr<Initializer>;
 // Translation unit: list of external declarations
 struct TranslationUnit : Node {
     std::vector<ExternalDeclPtr> externals;
+    // #333: every memory index named by a `wvmcc_memspace(N)` struct or union
+    // definition in this TU, in first-seen order. A claim for N declares
+    // memory N for the TU, the way a __builtin_wvmcc_memory_grow(N, ...) call
+    // does.
+    std::vector<uint8_t> memspaceClaims;
 };
 
 // Bitmask-based specifier flags for compact representation and fast tests
@@ -103,6 +108,23 @@ struct DeclarationSpecifiers {
         // wrapped type.
         std::shared_ptr<DeclarationSpecifiers> atomicInner;
         std::string text; // textual fallback (typedef-name or other combined form)
+        // For a typedef-name: the typedef declaration it denotes where it is
+        // written, at block or file scope, recorded by the semantic pass while
+        // that scope is open. The name is resolved through it, not through the
+        // scopes open where the type is used: codegen resolves it after the
+        // block's scope is gone (#295), and a member or a typedef's body is
+        // used where a block-scope typedef of the same name may hide it (#302).
+        // Null when the name has not been bound.
+        std::shared_ptr<Declaration> typedefDecl;
+        // #320 A20: Kind::Simple standing for a scalar typedef-name the parser
+        // resolved (typedef_simple): the qualifiers that typedef carries,
+        // `const` for `typedef const int CI;`.
+        TypeQualifier typedefQual{TypeQualifier::None};
+        // #336: Kind::Simple standing for a scalar typedef-name that carries a
+        // wvmcc_memspace(N) claim (`typedef uint64_t __attribute__((
+        // wvmcc_memspace(4))) W;`, or a typedef of such a name). nullopt = no
+        // claim.
+        std::optional<uint8_t> typedefMemspace;
     };
 
     std::vector<TypeSpecifier> typeSpecifiers;
@@ -110,6 +132,9 @@ struct DeclarationSpecifiers {
     FunctionSpecifier funcSpecFlags{FunctionSpecifier::None};
     std::vector<std::string> alignSpec; // alignment specifiers may contain expressions
     std::vector<ExprPtr> alignExprs; // parsed alignment expressions from _Alignas(...)
+    // #254: the first `restrict` among these specifiers, where a diagnostic
+    // about it is reported.
+    std::optional<SourceSpan> restrictSpan;
 
     bool empty() const {
         return storageFlags == StorageClass::None && typeSpecifiers.empty() && typeQualFlags == TypeQualifier::None && funcSpecFlags == FunctionSpecifier::None && alignSpec.empty() && alignExprs.empty();
@@ -136,6 +161,13 @@ struct StructDeclarator {
 struct StructMember {
     DeclarationSpecifiers specifiers;
     std::vector<StructDeclarator> declarators; // empty means unnamed/anonymous declaration
+    // #252: the first token of the member declaration (its specifiers), where
+    // an error on an unnamed bit-field is reported, as host cc.
+    std::optional<SourceSpan> span;
+    // #328: the parser's sequence number when this member was parsed (0 =
+    // unknown), compared with StructOrUnionSpecifier::completedSeq to tell
+    // whether the member's struct/union type was complete at that point.
+    uint32_t parseSeq{0};
 };
 
 // Minimal holder for struct-or-union specifiers (name + whether body present).
@@ -144,6 +176,16 @@ struct StructOrUnionSpecifier {
     std::optional<std::string> name;
     bool hasBody{false};
     std::vector<StructMember> members;
+    // #328: the parser's sequence number when the body was completed (0 =
+    // unknown). The parser completes a forward-declared tag in place, so
+    // hasBody alone cannot say whether the type was complete earlier in the TU.
+    uint32_t completedSeq{0};
+    // #333: `struct __attribute__((wvmcc_memspace(N))) tag { ... }` claims that
+    // every object of this type lives in linear memory N (0..14), so an access
+    // through a pointer to it skips the run-time tag dispatch. nullopt = no
+    // claim (#337: 0 is a claim for mem[0]). Set on the definition, and copied
+    // into the specifier every reference to the tag shares.
+    std::optional<uint8_t> memspace;
 };
 
 // Minimal holder for enum specifiers (name + whether body present + enumerators).
@@ -153,6 +195,11 @@ struct DeclarationSpecifiers::TypeSpecifier::EnumSpecifier {
     struct Enumerator {
         std::string name;
         std::optional<ExprPtr> value; // optional constant-expression
+        // #267: for an enumerator declared inside a function, the integer
+        // literals the parser folded its uses to (its value, computed while
+        // parsing). The parser cannot size `sizeof expr`, so the semantic pass
+        // recomputes the value and rewrites these. #255: at file scope too.
+        std::shared_ptr<std::vector<ExprPtr>> foldedUses;
     };
     std::vector<Enumerator> enumerators;
 };
@@ -183,6 +230,15 @@ struct TypeNode : Node {
     std::string text; // textual fallback (typedef-name or other)
     // Struct/Union/Enum
     std::shared_ptr<StructOrUnionSpecifier> su;
+    // #320 A20: the type qualifiers of a Builtin/Struct/Union/Enum node, from
+    // its declaration specifiers (`const int` -> Const). A pointer layer keeps
+    // its own in ptrQual. Read only by the 6.5.16.1p1 qualifier check.
+    TypeQualifier qual{TypeQualifier::None};
+    // #336: a Builtin node for a scalar typedef claimed with
+    // wvmcc_memspace(N): every object of the type lives in memory N, so an
+    // access through a pointer to it skips the tag dispatch. Not part of type
+    // identity: `W *` and `uint64_t *` convert silently both ways.
+    std::optional<uint8_t> memspace;
 
     // Pointer
     std::shared_ptr<TypeNode> pointee;
@@ -224,6 +280,15 @@ struct Declarator : Node {
 
     // Pointer-specific info
     TypeQualifier ptrQual{TypeQualifier::None};
+    // #254: the `*` of this pointer layer, where a diagnostic about the layer
+    // (a restrict pointer to a function type) is reported. Kept apart from
+    // `span`, which the parser sets to the whole declarator's start on its
+    // outermost layer. #296: on an array layer, the `*` of `[*]`.
+    std::optional<SourceSpan> starSpan;
+    // #240: the declared identifier, when Kind==Identifier. `span` is
+    // overwritten with the declarator's first token on the outermost layer,
+    // which for `*p` is the `*`.
+    std::optional<SourceSpan> nameSpan;
 
     // Array-specific info
     struct ArrayInfo {
@@ -272,6 +337,10 @@ struct FunctionDef : Node {
 // Expressions
 struct Expr : Node {
     enum class Kind { Ident, Integer, Float, Char, String, Unary, PostfixUnary, Binary, Ternary, Call, Member, Index, Cast, Sizeof, AlignOf, CompoundLiteral, GenericSelection } kind;
+    // #219: from the outermost `(` to its `)` when the expression is written in
+    // parentheses. `span` stays the expression's own; a diagnostic about the
+    // operand as a whole uses this one, as host cc does.
+    std::optional<SourceSpan> parenSpan{};
 };
 
 struct IdentifierExpr : Expr { std::string name; };
@@ -290,8 +359,46 @@ struct IntegerLiteral : Expr {
     bool isLong{false};
     bool isLongLong{false};
 };
-struct StringLiteral : Expr { std::string value; };
-struct CharLiteral : Expr { char value; };
+// #168: `value` holds the literal's code units as little-endian bytes, without
+// the terminating null: UTF-8 for an unprefixed or u8 literal (elemSize 1),
+// UTF-16 for u (2), UTF-32 for U and L (4). `prefix` is 0, 'u', 'U' or 'L'
+// (u8 is 0: its elements are char).
+struct StringLiteral : Expr {
+    std::string value;
+    int elemSize = 1;
+    char prefix = 0;
+    size_t elementCount() const { return value.size() / (size_t)elemSize; }
+    // Element i (i == elementCount() is the terminating null) as its type's
+    // value: char is signed in wvmcc, char16_t/char32_t unsigned, wchar_t int.
+    long long element(size_t i) const {
+        if (i >= elementCount()) return 0;
+        unsigned long long v = 0;
+        for (int k = 0; k < elemSize; ++k)
+            v |= (unsigned long long)(unsigned char)value[i * elemSize + k] << (8 * k);
+        if (prefix == 0) return (long long)(signed char)(unsigned char)v;
+        if (prefix == 'L') return (long long)(std::int32_t)(std::uint32_t)v;
+        return (long long)v;
+    }
+};
+// `value` is an unprefixed constant's int value. #168: `prefix` is 0, 'u', 'U' or 'L'; a
+// prefixed constant's value is `wvalue`, of type char16_t, char32_t or wchar_t.
+struct CharLiteral : Expr {
+    std::int32_t value; // #292: an unprefixed constant's int value (multi-byte constants are packed)
+    char prefix = 0;
+    std::uint32_t wvalue = 0;
+};
+// #168: the type of a literal's element / character constant for a prefix:
+// char (plain string element; a plain character constant is int), char16_t
+// (unsigned short), char32_t (unsigned int) and wchar_t (int).
+inline std::vector<DeclarationSpecifiers::SimpleTypeSpecifier> literalElementSpecs(char prefix) {
+    using S = DeclarationSpecifiers::SimpleTypeSpecifier;
+    switch (prefix) {
+    case 'u': return {S::Unsigned, S::Short};
+    case 'U': return {S::Unsigned, S::Int};
+    case 'L': return {S::Int};
+    default:  return {S::Char};
+    }
+}
 struct FloatLiteral : Expr {
     double value;
     std::string raw;
@@ -306,11 +413,33 @@ struct UnaryExpr : Expr {
 struct PostfixUnaryExpr : Expr {
     enum class Op { Inc, Dec } op; // increment or decrement
     ExprPtr base;
+    // #239: the `++`/`--` token; a diagnostic about the operator itself (a
+    // non-lvalue operand) is located there, as host cc does. `span` stays the
+    // operand's.
+    SourceSpan opSpan{};
+};
+
+// #254: a type-name as written: its specifiers, the qualifiers and `*` of each
+// leading pointer, and a parenthesized abstract declarator (`(*)(int)`). The
+// TypeNode the parser builds for a type-name keeps neither the qualifiers of
+// its pointers nor a function type behind them; Semantic reads this instead
+// (6.7.3p2: a pointer to a function type shall not be restrict-qualified).
+struct TypeNameDecl {
+    // #332: the type name's first token, where a diagnostic about the type
+    // name as a whole (a missing type specifier) is reported.
+    std::optional<SourceSpan> span;
+    DeclarationSpecifiers specs;
+    std::vector<std::pair<TypeQualifier, SourceSpan>> leadingPointers;
+    DeclaratorPtr absDecl;
+    // #324: the `[n]` suffixes after absDecl (the sizeof and parenthesized
+    // forms keep them outside it), so Semantic can visit their bounds.
+    std::vector<ExprPtr> arrayDims;
 };
 
 struct CastExpr : Expr {
     TypeNodePtr type;
     ExprPtr expr;
+    std::shared_ptr<TypeNameDecl> typeName;   // #254
 };
 
 struct SizeofExpr : Expr {
@@ -321,6 +450,11 @@ struct SizeofExpr : Expr {
     // complete type via Semantic::canonicalTypeRepr (the `type` field only
     // ever held a placeholder for the type-name form).
     std::optional<DeclarationSpecifiers> typeSpecs;
+    std::shared_ptr<TypeNameDecl> typeName;   // #254: the `sizeof(type-name)` form
+    // #246: the value of `sizeof expr` in a file-scope initializer, computed
+    // by the semantic pass (which can type the operand); ConstExprEvaluator
+    // returns it when set. Unset elsewhere.
+    std::optional<long long> constValue;
 };
 
 struct AlignOfExpr : Expr {
@@ -328,21 +462,33 @@ struct AlignOfExpr : Expr {
     std::string typeText; // textual representation of the type inside _Alignof
     // Raw type-specifiers for `_Alignof(type-name)` (see SizeofExpr::typeSpecs).
     std::optional<DeclarationSpecifiers> typeSpecs;
-    // `_Alignof(expression)` operand (GNU/clang extension): when set, the
-    // alignment is that of the operand's type, honoring any _Alignas on a
-    // named object. Mutually exclusive with the type-name forms above.
+    // `_Alignof(expression)` operand: not C17, so the parser reports an error
+    // when it sets this (#258); the node is kept only for error recovery.
+    // Mutually exclusive with the type-name forms above.
     ExprPtr expr;
+    std::shared_ptr<TypeNameDecl> typeName;   // #263: the type-name form, as written
 };
 
 struct CompoundLiteral : Expr {
     TypeNodePtr type;
     InitializerPtr init;
+    std::shared_ptr<TypeNameDecl> typeName;   // #254
+    // #259: the `(` of the type name; a diagnostic about the literal as a
+    // whole is located there, as host cc does. `span` stays the list's.
+    SourceSpan lparenSpan{};
 };
 
 struct GenericAssociation {
     bool isDefault{false};
     TypeNodePtr type; // null for default
     ExprPtr expr;
+    // #263: the association's type-name as written (null for default). With a
+    // parenthesized abstract declarator, Semantic replaces `type` (which folds
+    // it into one pointer) with the type it names.
+    std::shared_ptr<TypeNameDecl> typeName;
+    // #295: where the type-name starts, for a diagnostic the semantic pass
+    // reports once the typedef-names are resolved.
+    std::optional<SourceSpan> typeSpan;
 };
 
 struct GenericSelectionExpr : Expr {
@@ -354,6 +500,9 @@ struct BinaryExpr : Expr {
     std::string op;
     ExprPtr lhs;
     ExprPtr rhs;
+    // #259: the operator token; a diagnostic about the operation as a whole
+    // is located there, as host cc does. `span` stays lhs-to-rhs.
+    SourceSpan opSpan{};
 };
 
 struct TernaryExpr : Expr {
@@ -368,11 +517,26 @@ struct CallExpr : Expr {
     // For __builtin_va_arg(ap, T): T is parsed as a type-name and stored here.
     // Null for all other calls.
     TypeNodePtr vaArgType;
+    // #322: for __builtin_wvmcc_memory_size / _grow, the memory index as the
+    // semantic pass computed it (it resolves enumeration constants, with
+    // scope); code generation uses it. Unset elsewhere.
+    std::optional<long long> memoryIndex;
 };
 
-struct MemberExpr : Expr { ExprPtr base; std::string member; bool isArrow = false; };
+struct MemberExpr : Expr {
+    ExprPtr base; std::string member; bool isArrow = false;
+    // #270: the member name; a diagnostic about the member's value is located
+    // there, as host cc does. `span` starts at the base.
+    SourceSpan memberSpan{};
+};
 
-struct IndexExpr : Expr { ExprPtr base; ExprPtr index; };
+struct IndexExpr : Expr {
+    ExprPtr base; ExprPtr index;
+    // #239: the `[` token; a diagnostic about the subscript as a whole (neither
+    // operand a pointer) is located there, as host cc does. `span` starts at
+    // the base.
+    SourceSpan bracketSpan{};
+};
 
 // Statements and block items
 struct Stmt : Node {
@@ -387,7 +551,9 @@ struct IfStmt : Stmt { ExprPtr cond; StmtPtr thenStmt; std::optional<StmtPtr> el
 
 struct WhileStmt : Stmt { ExprPtr cond; StmtPtr body; };
 
-struct ForStmt : Stmt { std::optional<BlockItemPtr> init; std::optional<ExprPtr> cond; std::optional<ExprPtr> step; StmtPtr body; };
+// `init` is clause-1: empty, one expression statement, or the declarations of
+// one declaration, one per declarator (`int i = 0, j = 5`), in order (#174 c).
+struct ForStmt : Stmt { std::vector<BlockItemPtr> init; std::optional<ExprPtr> cond; std::optional<ExprPtr> step; StmtPtr body; };
 
 struct ReturnStmt : Stmt { std::optional<ExprPtr> value; };
 
@@ -401,9 +567,11 @@ struct GotoStmt : Stmt { std::string label; };
 
 struct SwitchStmt : Stmt { ExprPtr cond; StmtPtr body; };
 
-struct CaseStmt : Stmt { ExprPtr value; StmtPtr stmt; };
+// keywordSpan: the `case` / `default` keyword (#297); span is the value /
+// the sub-statement, as the duplicate-label diagnostics use it.
+struct CaseStmt : Stmt { ExprPtr value; StmtPtr stmt; SourceSpan keywordSpan{}; };
 
-struct DefaultStmt : Stmt { StmtPtr stmt; };
+struct DefaultStmt : Stmt { StmtPtr stmt; SourceSpan keywordSpan{}; };
 
 struct LabelStmt : Stmt { std::string name; StmtPtr stmt; };
 
@@ -417,7 +585,30 @@ struct Designator {
     enum class Kind { Index, Member } kind{Kind::Index};
     std::optional<ExprPtr> index; // used when Kind==Index
     std::string member;           // used when Kind==Member
+    SourceSpan span;              // the `[` or `.` that starts it (#195, #214)
+    SourceSpan nameSpan;          // the member name, when Kind==Member (#209)
 };
+
+// #197: an anonymous struct/union member has no name, so a source designator
+// cannot select it. When Semantic's normalizeBraceElision rewrites a static
+// initializer into its fully braced form, it names such a member by
+// its position among the members (anonymous ones counted as one each), as
+// "#anon:<position>". No identifier has this form, so it cannot clash with a
+// member name. Member lookups that see a rewritten initializer accept it.
+inline std::string anonymousMemberDesignatorName(size_t position) {
+    return "#anon:" + std::to_string(position);
+}
+inline std::optional<size_t> anonymousMemberDesignatorPosition(const std::string &name) {
+    static const std::string prefix = "#anon:";
+    if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0)
+        return std::nullopt;
+    size_t position = 0;
+    for (size_t i = prefix.size(); i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') return std::nullopt;
+        position = position * 10 + (size_t)(name[i] - '0');
+    }
+    return position;
+}
 
 // An initializer clause: optional list of designators followed by an initializer
 struct Initializer; // forward

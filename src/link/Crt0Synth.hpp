@@ -22,4 +22,10 @@ namespace wvmcc::link::crt0 {
 // If "main" is absent, errors out unless opts.no_stdlib is set.
 void synthesize(LinkContext& ctx);
 
+// #300: define the shadow-stack grow helper `__wvmcc_stack_grow` (see
+// codegen::startwrapper::makeStackGrowFunc) and export it as a link-only
+// symbol, so import resolution satisfies every TU's env.__wvmcc_stack_grow.
+// Runs before resolution; skipped with -nostdlib when nothing imports it.
+void synthesizeStackGrow(LinkContext& ctx);
+
 } // namespace wvmcc::link::crt0

@@ -31,7 +31,9 @@ struct CharacterInfo {
     std::string lexeme;
 };
 struct CharacterToken { CharacterInfo info; };
-struct StringLiteralToken { std::string lexeme; };
+// #168: `lexeme` is the decoded content as little-endian code units of the
+// literal's type (see encodeLiteralUnits); `prefix` is "", "u8", "u", "U" or "L".
+struct StringLiteralToken { std::string lexeme; std::string prefix; };
 struct PunctuatorToken { std::string lexeme; };
 
 struct IntegerInfo {

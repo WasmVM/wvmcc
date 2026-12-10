@@ -108,6 +108,15 @@ std::optional<PPToken> Preprocessor::next() {
             std::string newInner = lin + rin;
             t.lexeme = combinedPrefix + std::string(1, lq) + newInner + std::string(1, lq);
             t.decodedString = newInner;
+            // #168: the elements concatenate; the lexer encodes them for the
+            // combined prefix. A literal without decoded elements (e.g. one
+            // made by #) contributes its UTF-8 text as code points.
+            {
+                std::vector<LiteralUnit> lu = t.decodedUnits ? *t.decodedUnits : literalUnitsFromUtf8(lin);
+                const std::vector<LiteralUnit> ru = right.decodedUnits ? *right.decodedUnits : literalUnitsFromUtf8(rin);
+                lu.insert(lu.end(), ru.begin(), ru.end());
+                t.decodedUnits = std::move(lu);
+            }
             t.span.end = right.span.end;
             t.copyPaint(right);
         }
@@ -186,15 +195,47 @@ bool Preprocessor::pushFile(const std::string& path) {
         macroTable.defineObjectMacro("__STDC__", p1);
         std::vector<PPToken> ver; ver.push_back(PPToken{ .kind = PPTokenKind::PPNumber, .span = {}, .lexeme = "201710L", .paintedMacros = {} });
         macroTable.defineObjectMacro("__STDC_VERSION__", ver);
-        std::vector<PPToken> zero; zero.push_back(PPToken{ .kind = PPTokenKind::PPNumber, .span = {}, .lexeme = "0", .paintedMacros = {} });
-        macroTable.defineObjectMacro("__STDC_HOSTED__", zero);
+        std::vector<PPToken> hosted; hosted.push_back(PPToken{ .kind = PPTokenKind::PPNumber, .span = {}, .lexeme = hosted_ ? "1" : "0", .paintedMacros = {} });
+        macroTable.defineObjectMacro("__STDC_HOSTED__", hosted);
         std::vector<PPToken> one; one.push_back(PPToken{ .kind = PPTokenKind::PPNumber, .span = {}, .lexeme = "1", .paintedMacros = {} });
         macroTable.defineObjectMacro("__STDC_NO_ATOMICS__", one);
         macroTable.defineObjectMacro("__STDC_NO_COMPLEX__", one);
         macroTable.defineObjectMacro("__STDC_NO_THREADS__", one);
+        // __STDC_NO_VLA__ is not defined: variable length arrays and variably
+        // modified types are supported (6.10.8.3p1, #299).
+        // 6.10.8.2: char16_t and char32_t values (u'' / u"" and U'' / U"")
+        // are UTF-16 and UTF-32 encoded (#168), in every mode (#179).
+        macroTable.defineObjectMacro("__STDC_UTF_16__", one);
+        macroTable.defineObjectMacro("__STDC_UTF_32__", one);
+
+        applyCommandLineMacros();
     }
 
     return true;
+}
+
+// -D and -U from the command line (#129), run through the same directive
+// parsers as `#define` and `#undef` so the accepted spellings, the protected
+// names (6.10.8p2) and the diagnostics are exactly those of the directives.
+// A diagnostic that comes out of one names the option, since it has no
+// source position to point at.
+void Preprocessor::applyCommandLineMacros() {
+    for (const auto& [isDefine, text] : commandLineMacros_) {
+        std::string body = text;
+        if (isDefine) {
+            auto eq = body.find('=');
+            if (eq == std::string::npos) body += " 1";
+            else body[eq] = ' ';
+        }
+        std::istringstream in(body + "\n");
+        Tokenizer tz(in);
+        const size_t before = diagnostics.size();
+        if (isDefine) (void)handleDefineDirective(tz);
+        else          (void)handleUndefDirective(tz);
+        for (size_t i = before; i < diagnostics.size(); ++i) {
+            diagnostics[i].message = std::string(isDefine ? "-D" : "-U") + " '" + text + "': " + diagnostics[i].message;
+        }
+    }
 }
 
 std::optional<PPToken> Preprocessor::readRawToken() {
@@ -309,9 +350,10 @@ bool Preprocessor::handleIdentifierExpansionToken(const PPToken& tok) {
         std::vector<PPToken> substituted;
         for (auto repl : m->replacement) {
             repl.paint(m->name);
-            if (repl.kind == PPTokenKind::Identifier && repl.lexeme == "__LINE__") {
-                repl.span = tok.span;
-            }
+            // #192: a token from the macro body is located at the invocation,
+            // so a diagnostic on it names the file and line of the use (this
+            // also gives __LINE__ the invocation's line).
+            repl.span = tok.span;
             substituted.push_back(repl);
         }
         auto expanded = expandMacros(substituted);
@@ -901,6 +943,7 @@ static bool isProtectedMacroName(const std::string& name) {
         "defined", "__LINE__", "__FILE__", "__DATE__", "__TIME__",
         "__STDC__", "__STDC_VERSION__", "__STDC_HOSTED__",
         "__STDC_NO_ATOMICS__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__",
+        "__STDC_UTF_16__", "__STDC_UTF_32__",
     };
     return names.count(name) != 0;
 }
@@ -1084,9 +1127,19 @@ bool Preprocessor::handleCloseParen(std::vector<PPToken>& currentArg, std::vecto
                                     const PPToken& tok, CloseParenContext& ctx) {
     ctx.parenDepth--;
     if (ctx.parenDepth == 0) {
-        if (!currentArg.empty() || args.empty()) {
-            args.push_back(currentArg);
-        }
+        // #127: the segment before the closing paren is always an argument,
+        // even when it is empty. 6.10.3p11 lets an argument consist of zero
+        // preprocessing tokens, so `TWO(1,)` supplies two. Skipping the push
+        // when `args` was already non-empty dropped exactly the *trailing*
+        // empty one — leading and middle ones survived, because a comma had
+        // pushed them — and the arity check then saw one argument too few and
+        // silently declined the expansion.
+        //
+        // An invocation with nothing at all between the parens still yields
+        // one empty argument, which is right for a macro that has parameters
+        // (`#define F(x) [x]` makes `F()` expand to `[]`); collectMacroArguments
+        // drops it afterwards for a macro that declares none (#126).
+        args.push_back(currentArg);
         ctx.endIdx = ctx.k;
         return true;
     }
@@ -1143,6 +1196,19 @@ std::vector<std::vector<PPToken>> Preprocessor::collectMacroArguments(
         }
     }
     
+    // 6.10.3p4: `F()` on a macro whose parameter list is empty supplies ZERO
+    // arguments, not one empty one. handleCloseParen keeps the empty argument
+    // because for a macro that *has* parameters it is a real one — `#define
+    // F(x) [x]` makes `F()` expand to `[]` — but for `#define ZERO() 42` it
+    // made the arity check see 1 argument against 0 parameters, so `ZERO()`
+    // was left unexpanded and reached the parser as an undeclared identifier
+    // (#126). A variadic macro keeps it: `#define V(...)` takes that empty
+    // list as an empty __VA_ARGS__.
+    if (m && !m->variadic && m->params.empty()
+        && args.size() == 1 && args.front().empty()) {
+        args.clear();
+    }
+
     collectVariadicArgs(args, m);
     return args;
 }
@@ -1303,17 +1369,19 @@ std::vector<PPToken> Preprocessor::substituteParameters(
     for (size_t rIdx = 0; rIdx < m->replacement.size(); ++rIdx) {
         const auto& repl = m->replacement[rIdx];
         
-        if (tryProcessStringification(m, rIdx, args, substituted)) continue;
+        if (tryProcessStringification(m, rIdx, args, substituted)) {
+            substituted.back().span = invocationToken.span;   // #192
+            continue;
+        }
         bool pasteAdjacent = isPasteAdjacent(m, rIdx);
         if (tryProcessVarArgs(m, repl, pasteAdjacent, args, substituted)) continue;
         if (tryProcessRegularParam(m, repl, pasteAdjacent, args, substituted)) continue;
         
-        // Not a parameter - copy token and paint it
+        // Not a parameter - copy token and paint it. #192: located at the
+        // invocation (argument tokens keep their own, use-site, locations).
         auto replToken = repl;
         replToken.paint(m->name);
-        if (replToken.kind == PPTokenKind::Identifier && replToken.lexeme == "__LINE__") {
-            replToken.span = invocationToken.span;
-        }
+        replToken.span = invocationToken.span;
         substituted.push_back(replToken);
     }
     
@@ -1351,6 +1419,9 @@ std::vector<PPToken> Preprocessor::handleTokenPasting(const std::vector<PPToken>
                 // Paste: concatenate previous and next token lexemes
                 if (!result.empty()) {
                     result.back().lexeme += tokens[nextIdx].lexeme;
+                    // #192: the pasted token takes the `##` token's location,
+                    // which (being from the macro body) is the invocation.
+                    result.back().span = tok.span;
                     idx = nextIdx;  // Skip to next token
                     continue;
                 }
@@ -1464,9 +1535,7 @@ std::vector<PPToken> Preprocessor::expandMacros(const std::vector<PPToken>& toke
         std::vector<PPToken> substituted;
         for (auto repl : m->replacement) {
             repl.paint(m->name);
-            if (repl.kind == PPTokenKind::Identifier && repl.lexeme == "__LINE__") {
-                repl.span = t.span;  // Update to invocation site
-            }
+            repl.span = t.span;  // #192: located at the invocation
             substituted.push_back(repl);
         }
 
@@ -1558,6 +1627,13 @@ std::optional<int64_t> Preprocessor::evaluateConstantExpression(const std::vecto
     }
 
     auto expanded = expandMacros(preprocessed);
+    // #292: an unprefixed character constant has in #if the same value as in
+    // an expression (6.10.1p4, docs/spec.md): decode its escape sequences and
+    // pack a multi-byte one here, so the evaluator sees that value.
+    for (auto& t : expanded) {
+        if (t.kind != PPTokenKind::CharConst || t.lexeme.empty() || t.lexeme.front() != '\'') continue;
+        normalizeLiteralToken(t);
+    }
     ConstExprParser parser(macroTable, diagnostics);
     return parser.evaluate(expanded);
 }
@@ -1573,26 +1649,6 @@ bool Preprocessor::handleIfDirective(Tokenizer& tokenizer, const std::vector<PPT
     // mirrors handleIfdef. checkActiveState() is correct here because the new
     // frame has not been pushed yet.
     frame.currentlyActive = frame.seenTrueBranch && checkActiveState();
-    frame.inElse = false;
-    conditionalStack.push_back(frame);
-    return true;
-}
-
-bool Preprocessor::handleIfdefDirective(const std::string& macroName) {
-    bool isDefined = macroTable.isDefined(macroName);
-    ConditionalFrame frame;
-    frame.seenTrueBranch = isDefined;
-    frame.currentlyActive = isDefined;
-    frame.inElse = false;
-    conditionalStack.push_back(frame);
-    return true;
-}
-
-bool Preprocessor::handleIfndefDirective(const std::string& macroName) {
-    bool isDefined = macroTable.isDefined(macroName);
-    ConditionalFrame frame;
-    frame.seenTrueBranch = !isDefined;
-    frame.currentlyActive = !isDefined;
     frame.inElse = false;
     conditionalStack.push_back(frame);
     return true;
@@ -1961,6 +2017,11 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
     std::string inner = orig.substr(i + 1, end - (i + 1));
     std::string out;
     out.reserve(inner.size());
+    // #168: the decoded elements, encoded for the prefix once it is final
+    // (after phase-6 concatenation). `out` keeps the UTF-8 rendering, except
+    // that an octal/hex escape in an unprefixed or u8 literal is one byte.
+    const bool narrow = prefix.empty() || prefix == "u8";
+    std::vector<LiteralUnit> units;
 
     // 6.4.4.4p9: an octal or hexadecimal escape must be representable in the
     // constant's corresponding type — unsigned char when unprefixed or u8,
@@ -1991,8 +2052,15 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
     for (size_t p = 0; p < inner.size();) {
         char c = inner[p];
         if (c != '\\') {
-            out.push_back(c);
-            ++p;
+            // A source character: one UTF-8 sequence is one code point.
+            size_t q = p + 1;
+            while (q < inner.size() && inner[q] != '\\'
+                   && (static_cast<unsigned char>(inner[q]) & 0xC0) == 0x80) ++q;
+            std::string seq = inner.substr(p, q - p);
+            auto cps = literalUnitsFromUtf8(seq);
+            units.insert(units.end(), cps.begin(), cps.end());
+            out += seq;
+            p = q;
             continue;
         }
         // backslash escape
@@ -2002,17 +2070,14 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
             break;
         }
         char e = inner[p++];
-        if (e == 'n') { out.push_back('\n'); out.back() = '\n'; continue; }
-        if (e == 't') { out.push_back('\t'); out.back() = '\t'; continue; }
-        if (e == 'r') { out.push_back('\r'); out.back() = '\r'; continue; }
-        if (e == 'a') { out.push_back(static_cast<char>(0x07)); continue; }
-        if (e == 'b') { out.push_back(static_cast<char>(0x08)); continue; }
-        if (e == 'f') { out.push_back(static_cast<char>(0x0C)); continue; }
-        if (e == 'v') { out.push_back(static_cast<char>(0x0B)); continue; }
-        if (e == '\\') { out.push_back('\\'); out.back() = '\\'; continue; }
-        if (e == '"') { out.push_back('"'); continue; }
-        if (e == '\'') { out.push_back('\''); continue; }
-        if (e == '?') { out.push_back('?'); continue; }
+        int simple = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r'
+                   : e == 'a' ? 0x07 : e == 'b' ? 0x08 : e == 'f' ? 0x0C : e == 'v' ? 0x0B
+                   : (e == '\\' || e == '"' || e == '\'' || e == '?') ? e : -1;
+        if (simple >= 0) {
+            out.push_back(static_cast<char>(simple));
+            units.push_back({static_cast<uint32_t>(simple), false});
+            continue;
+        }
 
         if (e == 'x') {
             // hex sequence: one or more hex digits
@@ -2030,7 +2095,9 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
             if (overflow || val > escapeLimit) {
                 diagnostics.push_back(Diagnostic{.message = "hexadecimal escape sequence out of range (6.4.4.4p9)", .severity = Diagnostic::Severity::Error, .span = tok.span});
             }
-            push_codepoint_utf8(val);
+            units.push_back({val, true});
+            if (narrow) out.push_back(static_cast<char>(val & 0xFF));
+            else push_codepoint_utf8(val);
             continue;
         }
 
@@ -2052,6 +2119,7 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
             // replace surrogates and out-of-range
             if (val >= 0xD800 && val <= 0xDFFF) val = 0xFFFD;
             if (val > 0x10FFFF) val = 0xFFFD;
+            units.push_back({val, false});
             push_codepoint_utf8(val);
             continue;
         }
@@ -2067,18 +2135,22 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
             if (val > escapeLimit) {
                 diagnostics.push_back(Diagnostic{.message = "octal escape sequence out of range (6.4.4.4p9)", .severity = Diagnostic::Severity::Error, .span = tok.span});
             }
-            push_codepoint_utf8(val);
+            units.push_back({val, true});
+            if (narrow) out.push_back(static_cast<char>(val & 0xFF));
+            else push_codepoint_utf8(val);
             continue;
         }
 
         // default: unknown escape, emit the character itself
         out.push_back(e);
+        units.push_back({static_cast<uint32_t>(static_cast<unsigned char>(e)), false});
     }
     // For string literals, rebuild lexeme and attach decoded metadata
     if (tok.kind == PPTokenKind::StringLiteral) {
         std::string rebuilt = prefix + std::string(1, quote) + out + std::string(1, quote);
         tok.lexeme = rebuilt;
         tok.decodedString = out;
+        tok.decodedUnits = std::move(units);
         return;
     }
 
@@ -2086,8 +2158,37 @@ void Preprocessor::normalizeLiteralToken(PPToken& tok) {
     if (tok.kind == PPTokenKind::CharConst) {
         std::string rebuilt = prefix + std::string(1, quote) + out + std::string(1, quote);
         tok.lexeme = rebuilt;
-        unsigned int acc = 0;
-        for (unsigned char uc : out) acc = (acc << 8) | static_cast<unsigned int>(uc);
+        if (!narrow) {
+            // #168: a wide character constant is one code unit of its type.
+            // One that holds several characters, or one character needing more
+            // than one code unit (a UTF-16 surrogate pair), has an
+            // implementation-defined value (6.4.4.4p11); wvmcc rejects both
+            // (docs/spec.md).
+            size_t elemSize = 0, n = 0;
+            std::string enc = encodeLiteralUnits(units, prefix, elemSize, n);
+            if (units.size() > 1) {
+                diagnostics.push_back(Diagnostic{.message = "wide character constant contains more than one character (6.4.4.4p11)", .severity = Diagnostic::Severity::Error, .span = tok.span});
+            } else if (n > 1) {
+                diagnostics.push_back(Diagnostic{.message = "character not representable in a single code unit of the character constant's type (6.4.4.4p11)", .severity = Diagnostic::Severity::Error, .span = tok.span});
+            }
+            uint32_t v = 0;
+            for (size_t k = 0; k < elemSize && k < enc.size(); ++k)
+                v |= static_cast<uint32_t>(static_cast<unsigned char>(enc[k])) << (8 * k);
+            tok.decodedCharValue = v;
+            return;
+        }
+        // 6.4.4.4p10: a single byte has the value of a (signed, docs/spec.md)
+        // char converted to int. #292: more than one byte — several characters,
+        // or one character whose UTF-8 form is several bytes — has an
+        // implementation-defined value: the bytes packed as unsigned, first
+        // byte most significant, keeping the last four, read as int
+        // (docs/spec.md). The value is the int's bits.
+        if (out.size() == 1) {
+            tok.decodedCharValue = static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(out[0])));
+            return;
+        }
+        uint32_t acc = 0;
+        for (unsigned char uc : out) acc = (acc << 8) | static_cast<uint32_t>(uc);
         tok.decodedCharValue = acc;
         return;
     }
@@ -2297,7 +2398,7 @@ void Preprocessor::pushTokenFrontWithConcat(const PPToken& tok) {
 
 bool Preprocessor::handlePragmaDirective(const std::vector<PPToken>& tokens) {
     if (isPragmaOnceDirective(tokens)) return true;
-    if (isStdcFpContractDirective(tokens)) return true;
+    if (isStdcStandardPragmaDirective(tokens)) return true;
 
     std::string pragmaContent = buildPragmaContent(tokens);
     trimTrailingWhitespace(pragmaContent);
@@ -2311,12 +2412,16 @@ bool Preprocessor::handlePragmaDirective(const std::vector<PPToken>& tokens) {
     return true;
 }
 
-// `#pragma STDC FP_CONTRACT ON|OFF|DEFAULT` (6.10.6p2, 6.5p8). Accepted with
-// no effect: wvmcc never contracts floating expressions, so the state is
-// permanently OFF (documented in docs/spec.md) and every setting is honored
-// vacuously (ON merely *permits* contraction). Recognizing it here keeps the
-// standard pragma from tripping the unknown-pragma warning (#113).
-bool Preprocessor::isStdcFpContractDirective(const std::vector<PPToken>& tokens) {
+// The standard pragmas `#pragma STDC FP_CONTRACT|FENV_ACCESS|CX_LIMITED_RANGE
+// ON|OFF|DEFAULT` (6.10.6p2). All three are accepted with no effect
+// (docs/spec.md): wvmcc never contracts floating expressions, so FP_CONTRACT
+// is permanently OFF and ON merely *permits* contraction (6.5p8, 7.12.2);
+// there is no <fenv.h> and no floating-point status or control state, so no
+// program can observe the FENV_ACCESS state (7.6.1); and there are no complex
+// types (__STDC_NO_COMPLEX__), so nothing CX_LIMITED_RANGE governs exists
+// (7.3.4). Placement is not checked. Recognizing them here keeps them from
+// tripping the unknown-pragma warning; any other form still takes it.
+bool Preprocessor::isStdcStandardPragmaDirective(const std::vector<PPToken>& tokens) {
     size_t idx = 0;
     auto skipWs = [&]{ while (idx < tokens.size() && tokens[idx].kind == PPTokenKind::Whitespace) idx++; };
     auto ident = [&](std::initializer_list<const char*> names) -> bool {
@@ -2329,7 +2434,7 @@ bool Preprocessor::isStdcFpContractDirective(const std::vector<PPToken>& tokens)
     skipWs();
     if (!ident({"STDC"})) return false;
     skipWs();
-    if (!ident({"FP_CONTRACT"})) return false;
+    if (!ident({"FP_CONTRACT", "FENV_ACCESS", "CX_LIMITED_RANGE"})) return false;
     skipWs();
     if (!ident({"ON", "OFF", "DEFAULT"})) return false;
     skipWs();

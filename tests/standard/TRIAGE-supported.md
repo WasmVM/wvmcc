@@ -1,6 +1,6 @@
 # Triage — failing `status-supported` standard tests
 
-Snapshot **2026-07-21**. Every test under `tests/standard/` asserts ISO C17; a
+Snapshot **2026-12-09** (wvmcc 9091ef13, optimizations 826d186b). Every test under `tests/standard/` asserts ISO C17; a
 failing `status-supported` test is a genuine wvmcc conformance gap (not a test
 bug). The 2026-06-15 backlog below is **cleared** — every failure class was
 resolved and its tracking issue closed; the suite's supported rows are 100%
@@ -11,11 +11,11 @@ dashboard-regeneration recipe.
 
 | Label | Pass / Total | Notes |
 |---|---|---|
-| `status-supported` | **520 / 520** | "should pass today" — all green |
+| `status-supported` | **1350 / 1350** | "should pass today" — all green |
 | `status-partial` | 1 / 1 | `goto` into nested scopes (switch-body entry still rejected) |
-| `status-deferred` | 0 / 2 | expected to fail — `_Thread_local` constraints (6.7.1p3), static/thread VLA constraints (6.7.6.2p2) |
-| `status-by-design` | 3 / 3 | assert wvmcc's documented divergence |
-| **Total** | **524 / 526** | the 2 failures are the deferred-feature conformance signal |
+| `status-deferred` | 1 / 3 | composite type of VLAs (6.2.7): no composite type is built, so rows 1 and 3 fail; row 2 passes |
+| `status-by-design` | 20 / 20 | assert wvmcc's documented divergence |
+| **Total** | **1372 / 1374** | the 2 failures are the deferred-feature conformance signal |
 
 Regenerate counts with: `cd build-Debug && ctest -L standard`.
 

@@ -1,11 +1,12 @@
 /* tests/standard/libc/iso646/alternative_spellings.c — <iso646.h> macros.
- * Catalog: LIBC-iso646-and-01 (docs/standard/libc.md). Verify=static-assert.
+ * Catalog: LIBC-iso646-and-01 (docs/standard/libc.md). Verify=exit.
  * ISO C17 7.9p1: <iso646.h> defines eleven object-like macros that expand
  * to the corresponding operator tokens:
  *   and -> &&   and_eq -> &=   bitand -> &    bitor -> |    compl -> ~
  *   not -> !    not_eq -> !=   or -> ||       or_eq -> |=   xor -> ^
  *   xor_eq -> ^=
- * Compile-only (-ffreestanding); a held assertion = pass. */
+ * The operator macros are checked by _Static_assert; the compound-assignment
+ * spellings by main (see below). */
 #include <iso646.h>
 
 /* Each macro must be #defined (7.9p1). */
@@ -74,12 +75,22 @@ _Static_assert((compl 0xF0u bitand 0xFFu) == 0x0Fu, "compl: ~0xF0u low byte 0x0F
 
 /* Compound-assignment spellings (and_eq -> &=, or_eq -> |=, xor_eq -> ^=)
  * cannot appear in a constant expression, but token-pasting via stringization
- * checks they expand to exactly the operator tokens (7.9p1). */
+ * checks they expand to exactly the operator tokens (7.9p1). A subscripted
+ * string literal is not an integer constant expression (6.6p6), so the
+ * characters are checked at run time; the length (sizeof of a string
+ * literal) still is one. */
 #define STR_(x) #x
 #define STR(x) STR_(x)
-_Static_assert(STR(and_eq)[0] == '&' && STR(and_eq)[1] == '=' &&
-               STR(and_eq)[2] == '\0', "and_eq expands to &=");
-_Static_assert(STR(or_eq)[0] == '|' && STR(or_eq)[1] == '=' &&
-               STR(or_eq)[2] == '\0', "or_eq expands to |=");
-_Static_assert(STR(xor_eq)[0] == '^' && STR(xor_eq)[1] == '=' &&
-               STR(xor_eq)[2] == '\0', "xor_eq expands to ^=");
+_Static_assert(sizeof STR(and_eq) == 3, "and_eq expands to two characters");
+_Static_assert(sizeof STR(or_eq) == 3, "or_eq expands to two characters");
+_Static_assert(sizeof STR(xor_eq) == 3, "xor_eq expands to two characters");
+
+int main(void) {
+    if (!(STR(and_eq)[0] == '&' && STR(and_eq)[1] == '=' &&
+          STR(and_eq)[2] == '\0')) return 1;   /* and_eq expands to &= */
+    if (!(STR(or_eq)[0] == '|' && STR(or_eq)[1] == '=' &&
+          STR(or_eq)[2] == '\0')) return 2;    /* or_eq expands to |= */
+    if (!(STR(xor_eq)[0] == '^' && STR(xor_eq)[1] == '=' &&
+          STR(xor_eq)[2] == '\0')) return 3;   /* xor_eq expands to ^= */
+    return 0;
+}

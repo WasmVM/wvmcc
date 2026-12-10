@@ -89,7 +89,7 @@ memidx  用途 Purpose
         [0..8)          null 哨兵 null-pointer sentinel (reserved)
         [8..__heap_base) 靜態資料 static data: 聚合體、字串字面值 aggregates, string literals
         [__heap_base..)  未來的堆積 future heap (malloc)
-  1     影子堆疊 Shadow stack (i64 addresses, 向下成長 grows downward)
+  1     影子堆疊 Shadow stack (i64 addresses, 從 0 向上成長 grows upward from 0, #300)
         取址的區域變數、聚合區域變數的呼叫框
         call frames for address-taken locals and aggregate locals
  2–14   以 __attribute__((wvmcc_memidx(N))) 明確放置的物件
@@ -107,11 +107,12 @@ memidx  用途 Purpose
 
 - **mem[1] — 影子堆疊 Shadow stack.** 大多數純量區域變數住在 wasm 的 `local`（暫存器式，
   無位址）。但**被取址**的區域變數（`&x`）與**聚合**區域變數（struct/陣列）需要真實位址，
-  因此配置在向下成長的影子堆疊上。一個可變 i64 全域充當堆疊指標，函式進入時遞減、離開時還原。
+  因此配置在向上成長的影子堆疊上。一個可變 i64 全域充當堆疊指標，函式進入時遞增（必要時先讓 mem[1]
+  成長）、離開時還原。
   Most scalar locals live in wasm `local`s (register-like, no address). But **address-taken**
   locals (`&x`) and **aggregate** locals (structs/arrays) need real addresses, so they are allocated
-  on the downward-growing shadow stack. A mutable i64 global acts as the stack pointer, decremented
-  on entry and restored on exit.
+  on the upward-growing shadow stack. A mutable i64 global acts as the stack pointer, incremented
+  on entry (growing mem[1] first when needed, #300) and restored on exit.
 
 ### 標記指標：跨記憶體解參 Tagged pointers: cross-memory dereference
 

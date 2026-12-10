@@ -20,12 +20,17 @@ int main() {
         ofs << "const volatile int c;\n";
         ofs << "inline int f() { return 0; }\n";
         ofs << "enum E { A, B = 3, C } e1;\n";
+        // #241: a later declaration that uses an existing enum type by tag is a
+        // reference, not a duplicate definition — must parse cleanly.
+        ofs << "enum E e2;\n";
         ofs << "enum { X = 1, Y, };\n";
-        ofs << "enum F;\n";
-        // C17 §6.7.2: _Bool, _Complex, _Imaginary type specifiers
+        // C17 §6.7.2.3p3: `enum identifier` without an enumerator list is only
+        // legal after the type is complete (LANG-6.7.2.3-03), so a bare forward
+        // declaration is not accepted — use a complete definition instead.
+        ofs << "enum F { Z };\n";
+        // C17 §6.7.2: the _Bool type specifier. (_Complex and _Imaginary are
+        // rejected since #175: wvmcc has no complex or imaginary types.)
         ofs << "_Bool flag;\n";
-        ofs << "_Complex double cd;\n";
-        ofs << "_Imaginary float imf;\n";
     }
 
     Preprocessor pp;
@@ -58,8 +63,6 @@ int main() {
     if (out.find("<Name>X</Name>") == std::string::npos || out.find("<Name>Y</Name>") == std::string::npos) { std::remove(fname.c_str()); return 12; }
     if (out.find("enum F") == std::string::npos && out.find("name=\"F\"") == std::string::npos) { std::remove(fname.c_str()); return 13; }
     if (out.find("_Bool") == std::string::npos) { std::cerr << "_Bool not found in AST output\n"; std::remove(fname.c_str()); return 14; }
-    if (out.find("_Complex") == std::string::npos) { std::cerr << "_Complex not found in AST output\n"; std::remove(fname.c_str()); return 15; }
-    if (out.find("_Imaginary") == std::string::npos) { std::cerr << "_Imaginary not found in AST output\n"; std::remove(fname.c_str()); return 16; }
 
     std::cout << "type-specifiers-test: OK" << std::endl;
     std::remove(fname.c_str());

@@ -93,6 +93,21 @@ typedef uint64_t uint_fast64_t;
 #define PTRDIFF_MIN  INT64_MIN
 #define PTRDIFF_MAX  INT64_MAX
 
+// 7.20.3p3-p5: limits of sig_atomic_t (`int`, <signal.h>), wchar_t (`int`,
+// <stddef.h>) and wint_t (`unsigned int`, <wchar.h>). Each macro has the type
+// of its type after integer promotion (7.20.3p2). WCHAR_* match <wchar.h>,
+// which defines them too.
+#define SIG_ATOMIC_MIN (-2147483647 - 1)
+#define SIG_ATOMIC_MAX 2147483647
+#ifndef WCHAR_MIN
+#define WCHAR_MIN (-2147483647 - 1)
+#endif
+#ifndef WCHAR_MAX
+#define WCHAR_MAX 2147483647
+#endif
+#define WINT_MIN     0U
+#define WINT_MAX     4294967295U
+
 // Constant-suffix helpers (matching C11 macro spelling).
 #define INT8_C(x)    x
 #define INT16_C(x)   x

@@ -15,6 +15,11 @@ struct S     g_s = { 3, { 'a', 'b', 'c' } };
 struct Outer g_o = { 0, { 2, { 'x', 'y' } } };
 char         g_m[2][4] = { { 'p', 'q' }, { 'r', 's' } };
 
+/* Captures the pointer a decayed array is actually passed as, so an argument
+ * position can be checked the same way an initializer is. */
+static long        g_seen;
+static void take_int_ptr(int *p) { g_seen = (long)p; }
+
 int main(void) {
     int arr[4] = { 10, 20, 30, 40 };
 
@@ -79,6 +84,55 @@ int main(void) {
     /* An array of arrays: `m[1]` is an array element of array type. */
     if (g_m[1] != &g_m[1][0]) return 23;
     if (g_m[1][0] != 'r') return 24;
+
+    /* Reached by dereferencing a pointer to an array. `*pa` has type
+     * "array of 4 int", so in a value context it decays to &arr[0] — the same
+     * address, since the first element starts where the array does. There is
+     * nothing to load, and loading is what went wrong here (#134): the array's
+     * first *element* was handed over as if it were an address. */
+    if (*pa != &arr[0]) return 25;               /* decay in a comparison   */
+    {
+        int *d = *pa;                            /* decay in an initializer */
+        if (d != &arr[0]) return 26;
+        if (d[2] != 30) return 27;
+    }
+    if (*pa + 1 != &arr[1]) return 28;           /* decay in ptr arithmetic */
+    if ((void *)*pa != (void *)arr) return 29;   /* decay in a cast         */
+
+    take_int_ptr(*pa);                           /* decay at an argument    */
+    if (g_seen != (long)&arr[0]) return 30;
+
+    /* Indexing through the pointer keeps working: `(*pa)[i]` never asks for
+     * the decayed value, so it took a different path and always did. */
+    if ((*pa)[0] != 10 || (*pa)[3] != 40) return 31;
+
+    /* sizeof is still the exception: `*pa` names the whole array. */
+    if (sizeof *pa != 4 * sizeof(int)) return 32;
+
+    /* But a second `*` applies to the array, not to a sizeof operand, so here
+     * `*pa` DOES decay first and `**pa` names an element. Both halves used to
+     * be wrong (#136): the type query gave up on an array operand, so sizeof
+     * was rejected outright, and the load fell back to a 4-byte i32 — right by
+     * luck for an int, wrong for anything else. */
+    if (sizeof **pa != sizeof(int)) return 35;
+    if (sizeof(**pa) != sizeof arr[0]) return 36;
+    if (**pa != 10) return 37;
+
+    /* The same through a pointer to a file-scope array, where the array is in
+     * a different memory than a local one. */
+    {
+        char (*pm)[4] = &g_m[1];
+        if (*pm != &g_m[1][0]) return 33;
+        if ((*pm)[1] != 's') return 34;
+
+        /* A char element is the case the fallback load got wrong: 4 bytes read
+         * from &g_m[1][0] pull in 's' and the padding, so the comparison sees
+         * 0x7372 where 'r' belongs. Truncation to a return code hides it, so
+         * this row compares in C rather than reporting the value. */
+        if (sizeof **pm != 1) return 38;
+        if (**pm != 'r') return 39;
+        if (**pm != *g_m[1]) return 40;
+    }
 
     return 0;
 }

@@ -14,78 +14,7 @@ Parser::Parser(Lexer &lexer) : lex(lexer) {
     typedef_names.insert("__builtin_va_list");
 }
 
-static bool initializerIsConstant(const InitializerPtr &init);
 static bool declaratorContainsPointer(const DeclaratorPtr &d);
-
-// Whether an expression is a valid static-storage-duration initializer constant
-// (6.6p7-9): an arithmetic constant expression, a null pointer constant, an
-// address constant, or such combined with an integer constant — broader than an
-// integer constant expression (e.g. `(void (*)(int))0` or `&obj`).
-static bool exprIsStaticInitConstant(const ExprPtr &e) {
-    if (!e) return false;
-    if (e->kind == Expr::Kind::String) return true;
-    if (e->kind == Expr::Kind::Float) return true;      // floating constant
-    // A bare identifier may name an array or function, which decays to an
-    // address constant (`static int *p = arr;`). The parser has no type
-    // information to tell that from a non-constant scalar object, so it defers
-    // the decision to semantic analysis, which re-checks with full types.
-    if (e->kind == Expr::Kind::Ident) return true;
-    if (ConstExprEvaluator::isIntegerConstantExpr(e)) return true;
-    if (e->kind == Expr::Kind::Cast) {
-        return exprIsStaticInitConstant(std::static_pointer_cast<CastExpr>(e)->expr);
-    }
-    if (e->kind == Expr::Kind::Unary) {
-        auto ue = std::static_pointer_cast<UnaryExpr>(e);
-        if (ue->op == "&") return true;                 // address constant: &object
-        if (ue->op == "+" || ue->op == "-" || ue->op == "~" || ue->op == "!")
-            return exprIsStaticInitConstant(ue->rhs);
-    }
-    if (e->kind == Expr::Kind::Binary) {
-        // An arithmetic constant expression: both operands constant under any
-        // arithmetic / bitwise / relational / logical operator.
-        auto be = std::static_pointer_cast<BinaryExpr>(e);
-        if (be->op != ",")
-            return exprIsStaticInitConstant(be->lhs) && exprIsStaticInitConstant(be->rhs);
-    }
-    if (e->kind == Expr::Kind::Ternary) {
-        auto te = std::static_pointer_cast<TernaryExpr>(e);
-        return exprIsStaticInitConstant(te->cond)
-            && exprIsStaticInitConstant(te->thenExpr)
-            && exprIsStaticInitConstant(te->elseExpr);
-    }
-    if (e->kind == Expr::Kind::Sizeof || e->kind == Expr::Kind::AlignOf) return true;
-    // A compound literal at file scope has static storage duration (6.5.2.5p5),
-    // so it is a valid static initializer when its own initializer list is
-    // constant — whether used by value (`static int x = (int){42};`) or via its
-    // address-constant decay (`static int *p = (int[]){1,2,3};`).
-    if (e->kind == Expr::Kind::CompoundLiteral) {
-        return initializerIsConstant(std::static_pointer_cast<CompoundLiteral>(e)->init);
-    }
-    return false;
-}
-
-static bool initializerIsConstant(const InitializerPtr &init) {
-    if (!init) return false;
-    if (init->kind == Initializer::Kind::Expr) {
-        if (!init->expr) return false;
-        return exprIsStaticInitConstant(init->expr);
-    }
-    // list: all clauses' inits must be constant
-    for (const auto &cl : init->clauses) {
-        if (cl.init) {
-            if (!initializerIsConstant(cl.init)) return false;
-        } else {
-            return false;
-        }
-        // if designator index present, ensure it's integer-constant
-        for (const auto &d : cl.designators) {
-            if (d.kind == Designator::Kind::Index) {
-                if (!d.index || !ConstExprEvaluator::isIntegerConstantExpr(*d.index)) return false;
-            }
-        }
-    }
-    return true;
-}
 
 // Evaluate an integer constant expression (very small evaluator).
 // Returns std::nullopt if not a constant integer.
@@ -130,7 +59,7 @@ std::vector<GnuAttribute> Parser::parseGnuAttributeSpecifierList() {
                         lex.next();
                     }
                 }
-                acceptPunct(")");
+                expectClose(")");   // #217
             }
             result.push_back(std::move(attr));
             // optional comma between attributes
@@ -139,35 +68,61 @@ std::vector<GnuAttribute> Parser::parseGnuAttributeSpecifierList() {
             }
         }
         // expect '))'
-        acceptPunct(")");
-        acceptPunct(")");
+        expectClose(")");   // #217
+        expectClose(")");   // #217
     }
     return result;
 }
 
-int Parser::parseAbstractPointerDepth() {
+int Parser::parseAbstractPointerDepth(std::vector<std::pair<TypeQualifier, SourceSpan>> *leading) {
     int depth = 0;
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "*") {
-        lex.next();
+        const SourceSpan star = lex.next()->span;
         depth++;
+        TypeQualifier q = TypeQualifier::None;
         // Skip type-qualifiers after `*` (`const`/`volatile`/`restrict`/`_Atomic`).
         while (lex.peek() && lex.peek()->kind() == TokenKind::Keyword) {
             const auto &kw = lex.peek()->lexeme();
-            if (kw == "const" || kw == "volatile" || kw == "restrict" || kw == "_Atomic") lex.next();
+            if (kw == "const") q |= TypeQualifier::Const;
+            else if (kw == "volatile") q |= TypeQualifier::Volatile;
+            else if (kw == "restrict") q |= TypeQualifier::Restrict;
+            else if (kw == "_Atomic") { q |= TypeQualifier::Atomic; diagnoseUnsupportedTypeKeyword(*lex.peek()); }   // #175
             else break;
+            lex.next();
         }
+        if (leading) leading->emplace_back(q, star);
     }
     return depth;
 }
 
-void Parser::parseAbstractArrayDims(std::vector<ExprPtr> &dims) {
+void Parser::parseAbstractArrayDims(std::vector<ExprPtr> &dims, std::vector<SourceSpan> *stars) {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "[") {
         lex.next();
+        // #296 (D7): `[*]`. These bounds belong to a type name of an
+        // expression, never to a prototype's parameter, so `[*]` is not
+        // allowed here. A caller that reports it itself passes `stars`.
+        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "*") {
+            auto star = *lex.next();
+            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "]") {
+                lex.next();
+                if (stars) stars->push_back(star.span);
+                else {
+                    wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+                    d.message = ConstExprEvaluator::kStarOutsidePrototype;
+                    d.span = star.span;
+                    diagnostics.push_back(std::move(d));
+                }
+                dims.push_back(nullptr);
+                continue;
+            }
+            lex.pushBack(star);
+        }
         ExprPtr sz = nullptr;
         if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "]")) {
+            ScopedFoldContext _sfc(*this);
             sz = parseAssignmentExpression();
         }
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "]") lex.next();
+        expectClose("]");   // #217
         dims.push_back(sz);
     }
 }
@@ -192,6 +147,8 @@ TypeNodePtr Parser::buildTypeNameNode(const DeclarationSpecifiers &specs, int po
         tn->kind = TypeNode::Kind::Builtin;
         tn->text = ts.text;
     }
+    tn->qual = specs.typeQualFlags | ts.typedefQual;   // #320
+    if (ts.kind == K::Simple) tn->memspace = ts.typedefMemspace;   // #336
     // Pointers bind innermost (`int *[10]` is array-of-pointer), so apply the
     // pointer layers before the array dimensions.
     for (int i = 0; i < pointerDepth; ++i) {
@@ -212,6 +169,209 @@ TypeNodePtr Parser::buildTypeNameNode(const DeclarationSpecifiers &specs, int po
     return tn;
 }
 
+// #269: the type of a type name with a parenthesized abstract declarator,
+// `int (*)[2]` or `int *(*)[2]`. parseDeclarator has read the declarator and
+// the suffixes after its `)` (attachDeclaratorHole puts the `[2]` beneath the
+// `*`), so the layers are applied as Semantic's applyDeclaratorLayers applies
+// a declaration's (6.7.6): the leading `*`s first, which bind innermost, then
+// the declarator from its deepest layer out. A pointer layer keeps its
+// qualifiers, as a declaration's does; the leading `*`s get none, as before.
+TypeNodePtr Parser::applyAbstractDeclarator(const TypeNodePtr &base, const TypeNameDecl &tn,
+                                            const std::vector<ExprPtr> &arrayDims) {
+    if (!base || !tn.absDecl || !arrayDims.empty()) return nullptr;
+    std::vector<DeclaratorPtr> layers;
+    for (auto cur = tn.absDecl; cur; cur = cur->inner.has_value() ? *cur->inner : nullptr) {
+        if (cur->kind != Declarator::Kind::Pointer && cur->kind != Declarator::Kind::Array)
+            return nullptr;
+        layers.push_back(cur);
+    }
+    // A run of array suffixes at the top of the chain is stacked outermost
+    // first (see reverseTopArrayRun in Semantic.cpp); put it in derivation order.
+    size_t topArrays = 0;
+    while (topArrays < layers.size() && layers[topArrays]->kind == Declarator::Kind::Array) ++topArrays;
+    std::reverse(layers.begin(), layers.begin() + topArrays);
+    TypeNodePtr cur = base;
+    for (size_t i = 0; i < tn.leadingPointers.size(); ++i) {
+        auto p = make_ast<TypeNode>();
+        p->kind = TypeNode::Kind::Pointer;
+        p->pointee = cur;
+        cur = p;
+    }
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        const auto &layer = *it;
+        if (layer->kind == Declarator::Kind::Pointer) {
+            auto p = make_ast<TypeNode>();
+            p->kind = TypeNode::Kind::Pointer;
+            p->pointee = cur;
+            p->ptrQual = layer->ptrQual;
+            cur = p;
+        } else {
+            auto a = make_ast<TypeNode>();
+            a->kind = TypeNode::Kind::Array;
+            a->element = cur;
+            a->arrayIsStar = layer->array.isStar;
+            a->arrayIsStatic = layer->array.isStatic;
+            a->arrayQual = layer->array.qual;
+            if (layer->array.size.has_value()) a->sizeExpr = layer->array.size.value();
+            cur = a;
+        }
+    }
+    return cur;
+}
+
+// #285: applyAbstractDeclarator's layer walk with function layers as well,
+// for the sizeof(type-name) path and (#289) the type of a compound literal,
+// in parseParenTypeName and in sizeof's own compound-literal branch (cast and
+// _Alignof keep applyAbstractDeclarator). A function layer is a function
+// returning the type built so far (6.7.6.3); its parameters are not built:
+// a pointer's size does not depend on what it points to, and for a compound
+// literal Semantic adds them (fillCompoundLiteralFunctionParams). A
+// type that is a function itself (sizeof of a function type, 6.5.3.4p1) gives
+// null, so the caller keeps the type it built before.
+TypeNodePtr Parser::sizeofAbstractDeclaratorType(const TypeNodePtr &base, const TypeNameDecl &tn,
+                                                 const std::vector<ExprPtr> &arrayDims) {
+    if (!base || !tn.absDecl || !arrayDims.empty()) return nullptr;
+    std::vector<DeclaratorPtr> layers;
+    for (auto cur = tn.absDecl; cur; cur = cur->inner.has_value() ? *cur->inner : nullptr) {
+        if (cur->kind != Declarator::Kind::Pointer && cur->kind != Declarator::Kind::Array
+            && cur->kind != Declarator::Kind::Function)
+            return nullptr;
+        layers.push_back(cur);
+    }
+    size_t topArrays = 0;
+    while (topArrays < layers.size() && layers[topArrays]->kind == Declarator::Kind::Array) ++topArrays;
+    std::reverse(layers.begin(), layers.begin() + topArrays);
+    TypeNodePtr cur = base;
+    for (size_t i = 0; i < tn.leadingPointers.size(); ++i) {
+        auto p = make_ast<TypeNode>();
+        p->kind = TypeNode::Kind::Pointer;
+        p->pointee = cur;
+        cur = p;
+    }
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        const auto &layer = *it;
+        if (layer->kind == Declarator::Kind::Pointer) {
+            auto p = make_ast<TypeNode>();
+            p->kind = TypeNode::Kind::Pointer;
+            p->pointee = cur;
+            p->ptrQual = layer->ptrQual;
+            cur = p;
+        } else if (layer->kind == Declarator::Kind::Function) {
+            auto f = make_ast<TypeNode>();
+            f->kind = TypeNode::Kind::Function;
+            f->element = cur;
+            f->hasParamTypeList = layer->function.hasParamTypeList;
+            f->isVariadic = layer->function.isVariadic;
+            cur = f;
+        } else {
+            auto a = make_ast<TypeNode>();
+            a->kind = TypeNode::Kind::Array;
+            a->element = cur;
+            a->arrayIsStar = layer->array.isStar;
+            a->arrayIsStatic = layer->array.isStatic;
+            a->arrayQual = layer->array.qual;
+            if (layer->array.size.has_value()) a->sizeExpr = layer->array.size.value();
+            cur = a;
+        }
+    }
+    if (cur->kind == TypeNode::Kind::Function) return nullptr;
+    return cur;
+}
+
+// #173 (D1): a type name — of sizeof, _Alignof, _Alignas, a cast, a compound
+// literal, a _Generic association or __builtin_offsetof — is rejected when it
+// is variably modified; diagnoseBlockScopeVMTypeName is for the callers that
+// support one at block scope (#295). `dims` are the trailing abstract
+// array bounds; `absDecl` is a parenthesized abstract declarator, if any (its
+// function parameters are a prototype's, #296).
+void Parser::diagnoseVMTypeName(const std::vector<ExprPtr> &dims, const DeclaratorPtr &absDecl) {
+    for (const auto &dim : dims) {
+        if (dim && !ConstExprEvaluator::isIntegerConstantExpr(dim)) {
+            wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = ConstExprEvaluator::kVMTypeNotSupported;
+            d.span = dim->span;
+            diagnostics.push_back(std::move(d));
+            return;
+        }
+    }
+    if (diagnoseStarTypeName(absDecl)) return;   // #296 (D7)
+    if (auto bad = ConstExprEvaluator::findVariablyModifiedLayer(absDecl)) {
+        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+        d.message = ConstExprEvaluator::kVMTypeNotSupported;
+        const auto &l = bad->layer;
+        d.span = (l->array.size.has_value() && *l->array.size) ? (*l->array.size)->span : absDecl->span;
+        diagnostics.push_back(std::move(d));
+    }
+}
+
+// #295: a type name of variably modified type is supported at block scope;
+// elsewhere diagnoseVMTypeName applies. #296: a parameter type inside it is
+// in a prototype, where a variable bound is treated as `[*]` (6.7.6.2p5);
+// a `[*]` of the type name's own layers is not (D7).
+void Parser::diagnoseBlockScopeVMTypeName(const std::vector<ExprPtr> &dims, const DeclaratorPtr &absDecl) {
+    if (blockDepth == 0) { diagnoseVMTypeName(dims, absDecl); return; }
+    diagnoseStarTypeName(absDecl);
+}
+
+// #296 (D7): a `[*]` of a type name's own layers, at the `*`. Returns whether
+// one was reported.
+bool Parser::diagnoseStarTypeName(const DeclaratorPtr &absDecl) {
+    auto star = ConstExprEvaluator::findStarLayer(absDecl);
+    if (!star) return false;
+    wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+    d.message = ConstExprEvaluator::kStarOutsidePrototype;
+    d.span = star->starSpan ? *star->starSpan : absDecl->span;
+    diagnostics.push_back(std::move(d));
+    return true;
+}
+
+// #175: complex, imaginary and atomic types are not provided (Owner decision
+// 2026-10-24), so each use of their keywords is an error at the keyword:
+// `_Complex` violates 6.7.2p3, the `_Atomic ( type-name )` specifier
+// 6.7.2.4p2 and the `_Atomic` qualifier 6.7.3p3, all constraints. `_Imaginary`
+// is not a type specifier in the 6.7.2p1 syntax at all; only annex G (G.2)
+// makes it one, and wvmcc does not define __STDC_IEC_559_COMPLEX__.
+void Parser::diagnoseUnsupportedTypeKeyword(const Token &kw, bool atomicSpecifier) {
+    wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+    const std::string k = kw.lexeme();
+    if (k == "_Complex")
+        d.message = "'_Complex' is not supported: wvmcc defines __STDC_NO_COMPLEX__ "
+                    "and has no complex types (C17 6.7.2p3, 6.10.8.3)";
+    else if (k == "_Imaginary")
+        d.message = "'_Imaginary' is not supported: wvmcc does not define "
+                    "__STDC_IEC_559_COMPLEX__ and has no imaginary types (C17 6.7.2p1, 6.10.8.3, G.2)";
+    else
+        d.message = std::string("'_Atomic' is not supported: wvmcc defines __STDC_NO_ATOMICS__ "
+                    "and has no atomic types (C17 ") + (atomicSpecifier ? "6.7.2.4p2" : "6.7.3p3") + ", 6.10.8.3)";
+    d.span = kw.span;
+    diagnostics.push_back(std::move(d));
+}
+
+bool Parser::startsUnknownTypeName() {
+    auto t = lex.peek();
+    if (!t || t->kind() != TokenKind::Identifier || typedef_names.count(t->lexeme())) return false;
+    const Token id = *lex.next();
+    auto u = lex.peek();
+    const bool typeUse = u && (u->kind() == TokenKind::Identifier
+        || (u->kind() == TokenKind::Punctuator && u->lexeme() == "*"));
+    lex.pushBack(id);
+    return typeUse;
+}
+
+void Parser::diagnoseUnknownTypeName(DeclarationSpecifiers &specs) {
+    if (!specs.typeSpecifiers.empty() || !startsUnknownTypeName()) return;
+    const Token id = *lex.next();
+    wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+    d.message = "unknown type name '" + id.lexeme() + "'";
+    d.span = id.span;
+    diagnostics.push_back(std::move(d));
+    // Recover as `int` so the declarators that follow are parsed, not skipped.
+    DeclarationSpecifiers::TypeSpecifier ts;
+    ts.kind = DeclarationSpecifiers::TypeSpecifier::Kind::Simple;
+    ts.simple.push_back(DeclarationSpecifiers::SimpleTypeSpecifier::Int);
+    specs.typeSpecifiers.push_back(ts);
+}
+
 // The declared identifier of a declarator, walking past pointer/array/function
 // adornments to the inner Identifier. `d->id.name` alone only works for a bare
 // identifier; a derived declarator like `Pair[2]` keeps the name in `inner`.
@@ -224,8 +384,101 @@ static std::string declaratorIdentName(const DeclaratorPtr &d) {
     return {};
 }
 
+// #336 ------------------------------------------------------------------------
+
+Parser::MemspaceAttr Parser::declarationMemspace(const std::vector<GnuAttribute> &attrs,
+                                                 const DeclarationSpecifiers &specs, const wvmcc::SourceSpan &at) {
+    MemspaceAttr r;
+    for (const auto &a : attrs) {
+        if (a.name != "wvmcc_memspace") continue;
+        r.present = true;
+        r.value.reset();
+        auto reject = [&](const std::string &msg) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = msg;
+            d.span = at;
+            diagnostics.push_back(std::move(d));
+        };
+        if (!specs.hasStorage(StorageClass::Typedef)) {
+            reject("wvmcc_memspace is allowed only on a struct or union definition or on a typedef of a scalar type");
+            return r;
+        }
+        if (a.intArgs.empty())
+            reject("wvmcc_memspace requires an integer memory index");
+        else if (a.intArgs.front() < 0 || a.intArgs.front() > 14)
+            reject("wvmcc_memspace index must be in 0..14 (15 is the function-pointer tag)");
+        else
+            r.value = (uint8_t)a.intArgs.front();
+    }
+    return r;
+}
+
+void Parser::diagnoseClaimedTypedefList(const MemspaceAttr &claim, size_t declarators, const wvmcc::SourceSpan &at) {
+    if (!claim.value || declarators <= 1) return;
+    wvmcc::Diagnostic d;
+    d.severity = wvmcc::Diagnostic::Severity::Error;
+    d.message = "a typedef with wvmcc_memspace must declare a single name";
+    d.span = at;
+    diagnostics.push_back(std::move(d));
+}
+
 void Parser::recordTypedef(const std::string &name, const DeclarationSpecifiers &specs, const DeclaratorPtr &declr) {
     typedef_names.insert(name);
+    // #324 (G2): the name's outermost derivation is a parameter list (the
+    // Function layer directly over the identifier), or it is a bare alias of
+    // such a typedef-name. File scope only: a definition is at file scope,
+    // and a block-scope typedef must not drop the file-scope entry.
+    if (blockDepth == 0) {
+        const bool bareId = declr && declr->kind == Declarator::Kind::Identifier
+            && !(declr->inner.has_value() && *declr->inner)
+            && !declr->function.hasParamTypeList && declr->function.params.empty()
+            && declr->function.identifierList.empty()
+            && !declr->array.size.has_value() && !declr->array.isStar;
+        bool isFn = declr && declr->kind == Declarator::Kind::Function
+            && declr->inner.has_value() && *declr->inner
+            && (*declr->inner)->kind == Declarator::Kind::Identifier;
+        if (bareId)
+            for (const auto &ts : specs.typeSpecifiers)
+                if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::TypedefName
+                    && function_typedefs.count(ts.text)) isFn = true;
+        if (isFn) function_typedefs.insert(name);
+        else function_typedefs.erase(name);
+    }
+    // #336: a wvmcc_memspace(N) claim on this typedef (pendingTypedefMemspace_)
+    // is recorded below with the scalar type it names; a typedef that names
+    // anything else cannot carry one. A name redeclared without a claim keeps
+    // none from an earlier declaration.
+    typedef_simple_memspace.erase(name);
+    const auto claim = pendingTypedefMemspace_;
+    auto rejectClaim = [&](const std::string &msg) {
+        wvmcc::Diagnostic d;
+        d.severity = wvmcc::Diagnostic::Severity::Error;
+        d.message = msg;
+        d.span = declr ? declr->span : wvmcc::SourceSpan{};
+        diagnostics.push_back(std::move(d));
+    };
+    struct ClaimOnScalar {
+        bool scalar{false};
+        const std::optional<uint8_t> *claim;
+        std::function<void(const std::string &)> reject;
+        ~ClaimOnScalar() {
+            if (*claim && !scalar)
+                reject("wvmcc_memspace is allowed only on a struct or union definition or on a typedef of a scalar type");
+        }
+    } claimCheck{false, &claim, rejectClaim};
+    auto recordClaim = [&](std::optional<uint8_t> inherited) {
+        claimCheck.scalar = true;
+        if (claim && inherited && *claim != *inherited)
+            rejectClaim("typedef '" + name + "' is claimed for memory " + std::to_string(*claim)
+                        + " but its type is already claimed for memory " + std::to_string(*inherited)
+                        + " (wvmcc_memspace)");
+        const auto c = claim ? claim : inherited;
+        if (!c) return;
+        typedef_simple_memspace[name] = *c;
+        if (std::find(memspaceClaims_.begin(), memspaceClaims_.end(), *c) == memspaceClaims_.end())
+            memspaceClaims_.push_back(*c);
+    };
     // Only capture an underlying simple type when the declarator is a *bare*
     // identifier — no pointer/array/function adornment. A complex declarator
     // such as `(*F)(int)` keeps the Identifier kind at its root but carries the
@@ -246,13 +499,27 @@ void Parser::recordTypedef(const std::string &name, const DeclarationSpecifiers 
     using K = DeclarationSpecifiers::TypeSpecifier::Kind;
     if (ts.kind == K::Simple) {
         typedef_simple[name] = ts.simple;
+        typedef_simple_qual[name] = specs.typeQualFlags | ts.typedefQual;
+        // `void` is not a scalar type; it keeps its typedef_simple entry
+        // but takes no claim.
+        if (std::find(ts.simple.begin(), ts.simple.end(), DeclarationSpecifiers::SimpleTypeSpecifier::Void)
+            == ts.simple.end())
+            recordClaim(ts.typedefMemspace);
     } else if (ts.kind == K::StructOrUnion && ts.su) {
         // `typedef struct {...} T;` — remember the aggregate so sizeof(T) can
         // resolve its layout in a constant expression.
         typedef_struct[name] = ts.su;
     } else if (ts.kind == K::TypedefName) {
         auto it = typedef_simple.find(ts.text);
-        if (it != typedef_simple.end()) typedef_simple[name] = it->second;
+        if (it != typedef_simple.end()) {
+            typedef_simple[name] = it->second;
+            typedef_simple_qual[name] = specs.typeQualFlags | typedef_simple_qual[ts.text];
+            if (std::find(it->second.begin(), it->second.end(), DeclarationSpecifiers::SimpleTypeSpecifier::Void)
+                == it->second.end()) {
+                const auto im = typedef_simple_memspace.find(ts.text);
+                recordClaim(im == typedef_simple_memspace.end() ? std::nullopt : std::optional<uint8_t>(im->second));
+            }
+        }
         auto is = typedef_struct.find(ts.text);
         if (is != typedef_struct.end()) typedef_struct[name] = is->second;
     }
@@ -260,6 +527,7 @@ void Parser::recordTypedef(const std::string &name, const DeclarationSpecifiers 
 
 DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
     DeclarationSpecifiers specs;
+    std::vector<std::string> seenStorage; // storage-class keywords, in order (6.7.1p2)
 
     static const std::unordered_set<std::string> storage = {"typedef","extern","static","auto","register","_Thread_local"};
     static const std::unordered_set<std::string> typequal = {"const","volatile","restrict","_Atomic"};
@@ -318,6 +586,10 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
                     DeclarationSpecifiers::TypeSpecifier ts;
                     ts.kind = DeclarationSpecifiers::TypeSpecifier::Kind::Simple;
                     ts.simple = tsimple->second;
+                    if (auto q = typedef_simple_qual.find(t->lexeme()); q != typedef_simple_qual.end())
+                        ts.typedefQual = q->second;
+                    if (auto m = typedef_simple_memspace.find(t->lexeme()); m != typedef_simple_memspace.end())
+                        ts.typedefMemspace = m->second;   // #336
                     specs.typeSpecifiers.push_back(ts);
                     lex.next();
                     continue;
@@ -349,6 +621,24 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
         const std::string s = t->lexeme();
         // storage-class specifiers
         if (storage.count(s)) {
+            // 6.7.1p2 (Constraints): at most one storage-class specifier,
+            // except that _Thread_local may appear with static or extern.
+            // Reported at the later specifier, naming the first earlier one it
+            // cannot combine with. A repeated specifier is two specifiers too.
+            for (const auto& prev : seenStorage) {
+                const bool tlPair = (prev == "_Thread_local") != (s == "_Thread_local")
+                    && (prev == "static" || prev == "extern" || s == "static" || s == "extern");
+                if (tlPair) continue;
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = prev == s
+                    ? "duplicate storage-class specifier '" + s + "' (at most one is allowed)"
+                    : "cannot combine with previous '" + prev + "' declaration specifier";
+                d.span = t->span;
+                diagnostics.push_back(std::move(d));
+                break;
+            }
+            seenStorage.push_back(s);
             if (s == "typedef") specs.addStorage(StorageClass::Typedef);
             else if (s == "extern") specs.addStorage(StorageClass::Extern);
             else if (s == "static") specs.addStorage(StorageClass::Static);
@@ -362,19 +652,24 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
         if (typequal.count(s)) {
             if (s == "const") { specs.addTypeQual(TypeQualifier::Const); lex.next(); continue; }
             else if (s == "volatile") { specs.addTypeQual(TypeQualifier::Volatile); lex.next(); continue; }
-            else if (s == "restrict") { specs.addTypeQual(TypeQualifier::Restrict); lex.next(); continue; }
+            else if (s == "restrict") {
+                if (!specs.restrictSpan) specs.restrictSpan = lex.peek()->span;   // #254
+                specs.addTypeQual(TypeQualifier::Restrict); lex.next(); continue;
+            }
             else if (s == "_Atomic") {
                 // Peek to see if this is the `_Atomic(type)` form (type-specifier)
                 // Consume the `_Atomic` token and inspect next token.
-                lex.next();
-                if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
+                const Token atomicKw = *lex.next();
+                const bool atomicSpecifier = lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(";
+                diagnoseUnsupportedTypeKeyword(atomicKw, atomicSpecifier);   // #175: 6.7.2.4p4 tells the two forms apart
+                if (atomicSpecifier) {
                     // consume '('
                     lex.next();
                     // parse an inner declaration-specifiers representing the wrapped type
                     auto innerSpecs = parseDeclarationSpecifiers();
                     // expect ')'
                     if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Atomic(type)"; if (lex.peek()) d.span = lex.peek()->span; diagnostics.push_back(std::move(d));
+                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Atomic(type)"; d.span = spanHere();   /* #217 */ diagnostics.push_back(std::move(d));
                     } else {
                         lex.next();
                     }
@@ -414,6 +709,7 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
                 if (u->kind() != TokenKind::Keyword) break;
                 const std::string us = u->lexeme();
                 if (!types.count(us)) break;
+                if (us == "_Complex" || us == "_Imaginary") diagnoseUnsupportedTypeKeyword(*u);   // #175
                 parts.push_back(us);
                 lex.next();
             }
@@ -472,8 +768,12 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
                     int ptrDepth = parseAbstractPointerDepth();
                     std::vector<ExprPtr> arrayDims;
                     parseAbstractArrayDims(arrayDims);
+                    // #295: a block-scope `_Alignas(T[n])`; its alignment is the
+                    // element's, so the bound is not evaluated (D4(c)).
+                    if (!(blockDepth > 0 && ConstExprEvaluator::isBlockScopeVLATypeName(arrayDims, nullptr)))
+                        diagnoseVMTypeName(arrayDims, nullptr);
                     if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                        if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in _Alignas"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+                        { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in _Alignas"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217: also at end of input
                     } else lex.next();
                     auto ae = make_ast<AlignOfExpr>();
                     if (ptrDepth > 0 || !arrayDims.empty()) {
@@ -491,7 +791,7 @@ DeclarationSpecifiers Parser::parseDeclarationSpecifiers() {
                     auto expr = parseConditionalExpression();
                     // expect ')'
                     if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Alignas expression"; if (lex.peek()) d.span = lex.peek()->span; diagnostics.push_back(std::move(d));
+                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Alignas expression"; d.span = spanHere();   /* #217 */ diagnostics.push_back(std::move(d));
                     } else {
                         lex.next();
                     }
@@ -561,9 +861,38 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseStructOrUnionSpecifier() {
     auto kw = lex.peek();
     if (!kw) return ts;
     const std::string k = kw->lexeme();
+    const SourceSpan kwSpan = kw->span;   // #218
     su->kind = (k == "struct") ? StructOrUnionSpecifier::Kind::Struct : StructOrUnionSpecifier::Kind::Union;
     // consume keyword
     lex.next();
+
+    // #333: `struct __attribute__((...)) tag ...`, GCC's position for type
+    // attributes. Only wvmcc_memspace(N) means anything here; other names are
+    // accepted and ignored, as they are elsewhere.
+    std::optional<uint8_t> memspace;
+    std::optional<wvmcc::SourceSpan> memspaceSpan;
+    if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier
+        && lex.peek()->lexeme() == "__attribute__") {
+        const wvmcc::SourceSpan attrSpan = lex.peek()->span;
+        for (const auto& a : parseGnuAttributeSpecifierList()) {
+            if (a.name != "wvmcc_memspace") continue;
+            memspaceSpan = attrSpan;
+            auto reject = [&](const std::string& msg) {
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = msg;
+                d.span = attrSpan;
+                diagnostics.push_back(std::move(d));
+            };
+            if (a.intArgs.empty()) {
+                reject("wvmcc_memspace requires an integer memory index");
+            } else if (a.intArgs.front() < 0 || a.intArgs.front() > 14) {
+                reject("wvmcc_memspace index must be in 0..14 (15 is the function-pointer tag)");
+            } else {
+                memspace = (uint8_t)a.intArgs.front();
+            }
+        }
+    }
 
     // optional identifier
     std::optional<std::string> tagName;
@@ -582,9 +911,40 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseStructOrUnionSpecifier() {
         su->hasBody = true;
 
         // parse members using helper which implements full struct-declaration-list
+        // #218: the struct-declaration-list is not optional (6.7.2.1p1), so an
+        // empty struct or union (`{}`, a GNU extension) is an error, at its
+        // keyword as host cc reports it with -pedantic-errors. A list holding
+        // only a static_assert-declaration is not empty in the syntax (that is
+        // 6.7.2.1p8, no named members: undefined behaviour, no diagnostic).
+        const bool emptyList = lex.peek() && lex.peek()->kind() == TokenKind::Punctuator
+                               && lex.peek()->lexeme() == "}";
         su->members = parseStructDeclarationList();
+        su->completedSeq = ++parseSeq_;   // #328
+        if (emptyList) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = k + " with no members";
+            d.span = kwSpan;
+            diagnostics.push_back(std::move(d));
+        }
         // consume the trailing '}' if not already consumed by helper (helper stops at '}' and consumes it)
         // parseStructDeclarationList consumes the closing '}' itself, so nothing to do here
+    }
+
+    // #333: the claim belongs to the type, so it is stated where the type is
+    // defined; a bodyless reference cannot add or change one.
+    if (memspaceSpan && !hasBodyNow) {
+        wvmcc::Diagnostic d;
+        d.severity = wvmcc::Diagnostic::Severity::Error;
+        d.message = "wvmcc_memspace is allowed only on a struct or union definition";
+        d.span = *memspaceSpan;
+        diagnostics.push_back(std::move(d));
+        memspace.reset();
+    }
+    if (memspace) {
+        su->memspace = memspace;
+        if (std::find(memspaceClaims_.begin(), memspaceClaims_.end(), *memspace) == memspaceClaims_.end())
+            memspaceClaims_.push_back(*memspace);
     }
 
     ts.su = su;
@@ -627,6 +987,8 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseStructOrUnionSpecifier() {
                 // complete previously incomplete tag: copy members into the registered specifier
                 existing->hasBody = true;
                 existing->members = su->members;
+                existing->memspace = su->memspace;   // #333
+                existing->completedSeq = su->completedSeq;   // #328
                 // point ts.su to the canonical registered specifier
                 ts.su = existing;
             } else {
@@ -654,7 +1016,34 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseEnumSpecifier() {
     if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) {
         tagName = lex.peek()->lexeme();
         en->name = *tagName;
+        auto tagTok = lex.peek();
         lex.next();
+
+        // C 6.7.2.3p3 constraint: `enum identifier` without an enumerator list
+        // shall appear only after the type it specifies is complete (C17 N2176).
+        // Catch this at parse time, where source order is visible — by Semantic
+        // analysis the tag registry has already merged the reference into the
+        // later definition's shared pointer, so both look like a body and the
+        // error would be missed. This covers:
+        //   - forward references (`enum E e;` before `enum E { A,B };`) — #241 ruling
+        //   - bare enum forward declarations (`enum F;`)
+        // Both are rejected at the tag token, per docs/standard/language.md row
+        // LANG-6.7.2.3-03 (supported Negative).
+        bool bodyFollows = lex.peek() && lex.peek()->kind() == TokenKind::Punctuator
+                          && lex.peek()->lexeme() == "{";
+        if (!bodyFollows) {
+            auto it = enum_tag_registry.find(*tagName);
+            // A tag may be present in the registry yet still incomplete — a
+            // forward declaration or an earlier reference registered it with
+            // no body. The constraint is on completeness, so check both.
+            if (it == enum_tag_registry.end() || !it->second || !it->second->hasBody) {
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = "use of 'enum " + *tagName + "' before its type is complete";
+                d.span = tagTok->span;
+                diagnostics.push_back(std::move(d));
+            }
+        }
     }
 
     // optional body
@@ -668,7 +1057,9 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseEnumSpecifier() {
         // Running value for enumerators without an explicit `= expr` (6.7.2.2p3).
         long long nextEnumValue = 0;
         // parse enumerator list
-        while (auto p = lex.peek()) {
+        while (true) {
+            auto p = lex.peek();
+            if (!p) { diagnoseMissingCloseBrace(); break; }   // #203
             if (p->kind() == TokenKind::Punctuator && p->lexeme() == "}") { lex.next(); break; }
 
             // expect identifier
@@ -679,6 +1070,11 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseEnumSpecifier() {
                 // optional '=' constant-expression
                 if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "=") {
                     lex.next();
+                    // Inside a function, an earlier enumerator in the value
+                    // (`B = A * 5`) is folded by scope too; before #173 it was
+                    // left unfolded, the value failed to evaluate and B
+                    // silently took the previous value plus one.
+                    ScopedFoldContext _sfc(*this);
                     ev.value = parseConditionalExpression();
                 }
                 // Track the enumeration constant's value so it folds in later
@@ -691,7 +1087,20 @@ DeclarationSpecifiers::TypeSpecifier Parser::parseEnumSpecifier() {
                         auto v = ConstExprEvaluator::evalIntegerConstantExpr(*ev.value);
                         if (v.has_value()) val = *v;
                     }
-                    enum_constants[ev.name] = val;
+                    // A block's enumerators stay out of the file-scope
+                    // table, which outlives the block (#173).
+                    if (blockDepth == 0) {
+                        enum_constants[ev.name] = val;
+                        // #255: collect the literals its uses fold to.
+                        ev.foldedUses = std::make_shared<std::vector<ExprPtr>>();
+                        file_enum_uses[ev.name] = ev.foldedUses;
+                    } else {
+                        block_enum_constants[ev.name] = val;
+                        // #267: collect the literals its uses fold to.
+                        ev.foldedUses = std::make_shared<std::vector<ExprPtr>>();
+                        block_enum_uses[ev.name] = ev.foldedUses;
+                    }
+                    scoped_enum_constants[ev.name] = val;
                     nextEnumValue = val + 1;
                 }
                 en->enumerators.push_back(std::move(ev));
@@ -765,13 +1174,22 @@ static void attachDeclaratorHole(const DeclaratorPtr& chain, const DeclaratorPtr
     cur->inner = tail;
 }
 
-DeclaratorPtr Parser::parseDeclarator() {
+DeclaratorPtr Parser::parseDeclarator(bool paramListFirst) {
     DeclaratorPtr d = nullptr;
+
+    // Span of the declarator's first token, stamped onto the finished chain
+    // below. Semantic's declaration checks report against a declarator (or the
+    // Declaration built from it), so without this they render as `0:0` with no
+    // source line. Only `begin` is consumed by the caret renderer, and the
+    // lexer exposes no "last consumed token", so `end` stays the first token's
+    // end rather than the declarator's true extent.
+    std::optional<wvmcc::SourceSpan> declStart;
+    if (auto st = lex.peek()) declStart = st->span;
 
     // parse pointer sequence: '*' type-qualifier-listopt
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "*") {
         // consume '*'
-        lex.next();
+        const SourceSpan star = lex.next()->span;   // #254: the layer's position
         TypeQualifier q = TypeQualifier::None;
         // optional type qualifiers
         while (lex.peek() && lex.peek()->kind() == TokenKind::Keyword) {
@@ -779,12 +1197,13 @@ DeclaratorPtr Parser::parseDeclarator() {
             if (k == "const") { q |= TypeQualifier::Const; lex.next(); continue; }
             if (k == "volatile") { q |= TypeQualifier::Volatile; lex.next(); continue; }
             if (k == "restrict") { q |= TypeQualifier::Restrict; lex.next(); continue; }
-            if (k == "_Atomic") { q |= TypeQualifier::Atomic; lex.next(); continue; }
+            if (k == "_Atomic") { q |= TypeQualifier::Atomic; diagnoseUnsupportedTypeKeyword(*lex.peek()); lex.next(); continue; }   // #175
             break;
         }
         auto p = make_ast<Declarator>();
         p->kind = Declarator::Kind::Pointer;
         p->ptrQual = q;
+        p->starSpan = star;
         p->inner = d;
         d = p;
     }
@@ -800,16 +1219,20 @@ DeclaratorPtr Parser::parseDeclarator() {
     // function(void) returning int*".
     bool parenGrouped = false;
     DeclaratorPtr stashedPrefix = nullptr;
-    if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) {
+    if (paramListFirst) {
+        // #324: no direct-declarator; the suffix loop below takes the `(`.
+    } else if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) {
         auto id = make_ast<Declarator>();
         id->kind = Declarator::Kind::Identifier;
         id->id.name = lex.peek()->lexeme();
+        id->span = lex.peek()->span; // the declared name, for name-specific diagnostics
+        id->nameSpan = id->span;     // #240: kept when `span` is restamped below
         id->inner = d;
         lex.next();
         d = id;
     } else if (acceptPunct("(")) {
         auto inner = parseDeclarator();
-        acceptPunct(")");
+        expectClose(")");   // #217
         if (inner) {
             stashedPrefix = d;   // thread the pre-paren `*`s in after suffixes
             d = inner;
@@ -837,17 +1260,30 @@ DeclaratorPtr Parser::parseDeclarator() {
                 if (k == "const") { qual |= TypeQualifier::Const; lex.next(); continue; }
                 if (k == "volatile") { qual |= TypeQualifier::Volatile; lex.next(); continue; }
                 if (k == "restrict") { qual |= TypeQualifier::Restrict; lex.next(); continue; }
-                if (k == "_Atomic") { qual |= TypeQualifier::Atomic; lex.next(); continue; }
+                if (k == "_Atomic") { qual |= TypeQualifier::Atomic; diagnoseUnsupportedTypeKeyword(*lex.peek()); lex.next(); continue; }   // #175
                 break;
             }
+            // 6.7.6p1: `static` may also follow the qualifier list,
+            // `[ type-qualifier-list static assignment-expression ]` (#174 d).
+            if (!isStatic && lex.peek() && lex.peek()->kind() == TokenKind::Keyword && lex.peek()->lexeme() == "static") { isStatic = true; lex.next(); }
 
             // [ * ] form
             if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "*") {
-                lex.next();
-                acceptPunct("]");
+                const SourceSpan star = lex.next()->span;   // #296: where D7 reports a misplaced [*]
+                // #296 (D7): 6.7.6p1 has `[ static … assignment-expression ]`
+                // and `[ type-qualifier-list(opt) * ]`, but no `static` with `*`.
+                if (isStatic) {
+                    wvmcc::Diagnostic sd; sd.severity = wvmcc::Diagnostic::Severity::Error;
+                    sd.message = "expected an expression after 'static' in an array declarator; "
+                                 "'[*]' cannot follow 'static' (C17 6.7.6p1)";
+                    sd.span = star;
+                    diagnostics.push_back(std::move(sd));
+                }
+                expectClose("]");   // #217
                 auto arr = make_ast<Declarator>();
                 arr->kind = Declarator::Kind::Array;
                 arr->array.isStar = true;
+                arr->starSpan = star;
                 arr->array.isStatic = isStatic;
                 arr->array.qual = qual;
                 if (parenGrouped) attachDeclaratorHole(d, arr);
@@ -857,9 +1293,10 @@ DeclaratorPtr Parser::parseDeclarator() {
 
             std::optional<ExprPtr> size;
             if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "]")) {
+                ScopedFoldContext _sfc(*this);
                 size = parseConditionalExpression();
             }
-            acceptPunct("]");
+            expectClose("]");   // #217
             auto arr = make_ast<Declarator>();
             arr->kind = Declarator::Kind::Array;
             arr->array.size = size;
@@ -886,17 +1323,30 @@ DeclaratorPtr Parser::parseDeclarator() {
                     lex.next(); // consume to recover
                 }
                 // heuristics: if it starts with a type keyword or a typedef-name treat as parameter-type-list
-                if (lex.peek() && (lex.peek()->kind() == TokenKind::Keyword || (lex.peek()->kind() == TokenKind::Identifier && typedef_names.count(lex.peek()->lexeme())))) {
+                // #175: so is an unknown type name (`undeclared_t x`), which an
+                // identifier list cannot contain.
+                if (lex.peek() && (lex.peek()->kind() == TokenKind::Keyword || (lex.peek()->kind() == TokenKind::Identifier && typedef_names.count(lex.peek()->lexeme())) || startsUnknownTypeName())) {
                     hasParamTypeList = true;
+                    // Function prototype scope (6.2.1p4): a parameter hides an
+                    // enumeration constant of the same name in the parameters
+                    // after it, so in `(int N, int a[N])` the bound is the
+                    // parameter, not the constant (#173). Restored at `)`.
+                    EnumScopeGuard _enumGuard{*this};
+                    ++paramListDepth;
+                    struct ParamListDepthGuard { int &d; ~ParamListDepthGuard() { --d; } } _pldGuard{paramListDepth};
                     while (true) {
                         auto pspecs = parseDeclarationSpecifiers();
+                        diagnoseUnknownTypeName(pspecs);   // #175
                         Parameter param;
                         param.specifiers = pspecs;
-                        if (lex.peek() && (lex.peek()->kind() == TokenKind::Identifier || (lex.peek()->kind() == TokenKind::Punctuator && (lex.peek()->lexeme() == "(" || lex.peek()->lexeme() == "*")) )) {
+                        // `[` starts an abstract array declarator (`int [1]`,
+                        // 6.7.6.3; #191), as `*` starts an abstract pointer.
+                        if (lex.peek() && (lex.peek()->kind() == TokenKind::Identifier || (lex.peek()->kind() == TokenKind::Punctuator && (lex.peek()->lexeme() == "(" || lex.peek()->lexeme() == "*" || lex.peek()->lexeme() == "[")) )) {
                             param.declarator = parseDeclarator();
                         } else {
                             param.declarator = nullptr; // abstract-declarator not implemented
                         }
+                        if (param.declarator) hideEnumConstant(declaratorIdentName(param.declarator));
                         params.push_back(param);
                         if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ",") {
                             lex.next();
@@ -935,7 +1385,7 @@ DeclaratorPtr Parser::parseDeclarator() {
                 }
             }
 
-            acceptPunct(")");
+            expectClose(")");   // #217
             auto fn = make_ast<Declarator>();
             fn->kind = Declarator::Kind::Function;
             fn->function.params = params;
@@ -951,6 +1401,11 @@ DeclaratorPtr Parser::parseDeclarator() {
     // Splice the pre-paren pointer prefix in beneath the trailing suffixes
     // (deepest), so it qualifies the inner declarator's result type.
     if (parenGrouped && stashedPrefix) attachDeclaratorHole(d, stashedPrefix);
+
+    // Stamp the whole declarator's start onto the outermost node — the one
+    // callers reach as `declaration->declarator`. Nested nodes keep whatever
+    // they were given (the identifier node carries the declared name's span).
+    if (d && declStart) d->span = *declStart;
 
     return d;
 }
@@ -996,7 +1451,7 @@ std::shared_ptr<ExternalDecl::StaticAssert> Parser::parseStaticAssertNode() {
     }
 
     if (!(lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==")")) {
-        if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Static_assert"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+        { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Static_assert"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217: also at end of input
     } else {
         lex.next();
     }
@@ -1031,16 +1486,49 @@ std::shared_ptr<ExternalDecl::StaticAssert> Parser::parseStaticAssertNode() {
             if (sl) tmsg = std::string("static assertion failed: ") + sl->value;
         }
         d.message = tmsg;
-        if (expr) d.span = expr->span;
+        if (expr) d.span = expr->parenSpan.value_or(expr->span);   // #219: at its `(`, as host cc
         diagnostics.push_back(std::move(d));
     }
     return std::static_pointer_cast<ExternalDecl::StaticAssert>(sa);
 }
 
+void Parser::diagnoseMissingCloseBrace() {
+    wvmcc::Diagnostic d;
+    d.severity = wvmcc::Diagnostic::Severity::Error;
+    d.message = "expected '}'";
+    if (auto at = lex.endOfInput()) d.span = wvmcc::SourceSpan{*at, *at};
+    diagnostics.push_back(std::move(d));
+}
+
+std::optional<wvmcc::SourceSpan> Parser::spanHere() {
+    if (auto t = lex.peek()) return t->span;
+    if (auto at = lex.endOfInput()) return wvmcc::SourceSpan{*at, *at};
+    return std::nullopt;
+}
+
+ExprPtr Parser::closeParenthesized(const ExprPtr &inner, const SourceSpan &lparen) {
+    SourceSpan rparen = lex.peek() ? lex.peek()->span : lparen;
+    if (expectClose(")") && inner)   // #217
+        inner->parenSpan = SourceSpan{lparen.begin, rparen.end};
+    return inner;
+}
+
+bool Parser::expectClose(const std::string& p) {
+    if (acceptPunct(p)) return true;
+    wvmcc::Diagnostic d;
+    d.severity = wvmcc::Diagnostic::Severity::Error;
+    d.message = "expected '" + p + "'";
+    d.span = spanHere();
+    diagnostics.push_back(std::move(d));
+    return false;
+}
+
 std::vector<StructMember> Parser::parseStructDeclarationList() {
     std::vector<StructMember> members;
     // expect that '{' has already been consumed by caller
-    while (auto p = lex.peek()) {
+    while (true) {
+        auto p = lex.peek();
+        if (!p) { diagnoseMissingCloseBrace(); break; }   // #203
         if (p->kind() == TokenKind::Punctuator && p->lexeme() == "}") { lex.next(); break; }
 
         // A static_assert-declaration is a struct-declaration (C17 6.7.2.1).
@@ -1052,8 +1540,77 @@ std::vector<StructMember> Parser::parseStructDeclarationList() {
             continue;
         }
 
+        // GNU attributes on a member, in the file-scope positions (before the
+        // specifiers, between them and the declarator) plus after each
+        // struct-declarator (so after a bit-field width too). Unknown names
+        // are accepted and ignored; the wvmcc_* placement attributes mean
+        // nothing on a member and are rejected as on a non-typedef object.
+        // Returns whether an attribute specifier was present.
+        auto takeMemberAttrs = [&]() -> bool {
+            auto t = lex.peek();
+            if (!t || t->kind() != TokenKind::Identifier || t->lexeme() != "__attribute__") return false;
+            const wvmcc::SourceSpan attrSpan = t->span;
+            for (const auto& a : parseGnuAttributeSpecifierList()) {
+                std::string msg;
+                if (a.name == "wvmcc_memspace")
+                    msg = "wvmcc_memspace is allowed only on a struct or union definition or on a typedef of a scalar type";
+                else if (a.name == "wvmcc_memidx")
+                    msg = "wvmcc_memidx is allowed only on a file-scope declaration";
+                else
+                    continue;
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = msg;
+                d.span = attrSpan;
+                diagnostics.push_back(std::move(d));
+            }
+            return true;
+        };
+        // Skip to the member's `;` (consumed) or the closing `}` (left for
+        // the loop).
+        auto skipToMemberEnd = [&]() {
+            while (auto t = lex.peek()) {
+                if (t->kind() == TokenKind::Punctuator && t->lexeme() == ";") { lex.next(); break; }
+                if (t->kind() == TokenKind::Punctuator && t->lexeme() == "}") break;
+                lex.next();
+            }
+        };
+
+        takeMemberAttrs();
+
         // parse specifiers
+        const SourceSpan memberStart = lex.peek() ? lex.peek()->span : p->span;   // #252
         auto memberSpecs = parseDeclarationSpecifiers();
+        diagnoseUnknownTypeName(memberSpecs);   // #175: `undeclared_t m;`
+
+        // attributes between the specifiers and the declarator. #154: one
+        // *between* two specifiers (`unsigned __attribute__((x)) long z;`)
+        // is not an accepted position, as at file scope.
+        const std::optional<wvmcc::SourceSpan> midAttrSpan =
+            lex.peek() ? std::optional<wvmcc::SourceSpan>(lex.peek()->span) : std::nullopt;
+        if (takeMemberAttrs() && lex.peek()) {
+            const auto next = *lex.peek();
+            static const std::unordered_set<std::string> declSpecKeywords = {
+                "typedef","extern","static","auto","register","_Thread_local",
+                "const","volatile","restrict","_Atomic","inline","_Noreturn","_Alignas",
+                "void","char","short","int","long","float","double","signed","unsigned",
+                "_Bool","_Complex","_Imaginary","struct","union","enum"
+            };
+            const bool continuesSpecifiers =
+                (next.kind() == TokenKind::Keyword && declSpecKeywords.count(next.lexeme())) ||
+                (next.kind() == TokenKind::Identifier && memberSpecs.typeSpecifiers.empty() &&
+                 typedef_names.count(next.lexeme()));
+            if (continuesSpecifiers) {
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = "attribute specifier is not allowed between declaration specifiers";
+                d.span = midAttrSpan;
+                d.hint = "place __attribute__((...)) before the declaration specifiers, after them, or after the declarator";
+                diagnostics.push_back(std::move(d));
+                skipToMemberEnd();
+                continue;
+            }
+        }
 
         // if next is ';' -> anonymous member with no declarators
         if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ";") {
@@ -1067,9 +1624,11 @@ std::vector<StructMember> Parser::parseStructDeclarationList() {
         // otherwise parse struct-declarator-list
         StructMember m;
         m.specifiers = memberSpecs;
+        m.span = memberStart;
         while (true) {
             StructDeclarator sd = parseStructDeclarator();
             m.declarators.push_back(std::move(sd));
+            takeMemberAttrs();   // after the declarator / bit-field width
 
             if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ",") {
                 lex.next();
@@ -1078,9 +1637,28 @@ std::vector<StructMember> Parser::parseStructDeclarationList() {
             break;
         }
 
-        // require terminating ';'
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ";") lex.next();
+        // require terminating ';'. A token none of the parses above consumes
+        // (`int z );`, `int z = 3;`, the `)` left by an unparsed
+        // `__attribute__((...))`) used to stay put, so every iteration consumed
+        // nothing and the loop spun forever. Report it once and skip to the
+        // `;` (consumed) or the closing `}` (left for the loop), as #327 does
+        // for block-scope declarations, so each iteration makes progress.
+        bool strayReported = false;
+        while (auto t = lex.peek()) {
+            if (t->kind() == TokenKind::Punctuator && t->lexeme() == ";") { lex.next(); break; }
+            if (t->kind() == TokenKind::Punctuator && t->lexeme() == "}") break;
+            if (!strayReported) {
+                wvmcc::Diagnostic d;
+                d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = "expected ';' at end of member declaration";
+                d.span = t->span;
+                diagnostics.push_back(std::move(d));
+                strayReported = true;
+            }
+            lex.next();
+        }
 
+        m.parseSeq = ++parseSeq_;   // #328: after any tag its specifiers define
         members.push_back(std::move(m));
     }
     return members;
@@ -1089,15 +1667,6 @@ std::vector<StructMember> Parser::parseStructDeclarationList() {
 bool Parser::acceptPunct(const std::string &p) {
     auto t = lex.peek();
     if (t && t->kind() == TokenKind::Punctuator && t->lexeme() == p) {
-        lex.next();
-        return true;
-    }
-    return false;
-}
-
-bool Parser::acceptKeyword(const std::string &k) {
-    auto t = lex.peek();
-    if (t && t->kind() == TokenKind::Keyword && t->lexeme() == k) {
         lex.next();
         return true;
     }
@@ -1115,6 +1684,7 @@ TranslationUnitPtr Parser::parseTranslationUnit() {
         for (auto& pend : pendingExternals_) tu->externals.push_back(pend);
         pendingExternals_.clear();
     }
+    tu->memspaceClaims = memspaceClaims_;
     return tu;
 }
 
@@ -1123,10 +1693,49 @@ ExternalDeclPtr Parser::parseExternalDecl() {
     auto gnuAttrs = parseGnuAttributeSpecifierList();
     // gather specifiers (keywords like 'int', 'static', etc.)
     auto specs = parseDeclarationSpecifiers();
+    diagnoseUnknownTypeName(specs);   // #175: `undeclared_t *p;`
     // attributes may also appear between declaration-specifiers and declarator
+    std::optional<wvmcc::SourceSpan> midAttrSpan;
+    if (auto p = lex.peek(); p && p->kind() == TokenKind::Identifier && p->lexeme() == "__attribute__") {
+        midAttrSpan = p->span;
+    }
     {
         auto more = parseGnuAttributeSpecifierList();
         gnuAttrs.insert(gnuAttrs.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    }
+    // #154: an attribute *between* declaration specifiers (`extern
+    // __attribute__((...)) int x;`) is not one of the accepted positions. The
+    // specifier loop stops at `__attribute__`, the block above then takes it
+    // as the post-specifier attribute, and the specifier that follows lands
+    // where a declarator is expected — the fallback below reported that token
+    // ("unexpected token 'int'") and never mentioned the attribute. Name the
+    // real cause at the attribute, then recover the same way.
+    if (midAttrSpan && lex.peek()) {
+        const auto next = *lex.peek();
+        static const std::unordered_set<std::string> declSpecKeywords = {
+            "typedef","extern","static","auto","register","_Thread_local",
+            "const","volatile","restrict","_Atomic","inline","_Noreturn","_Alignas",
+            "void","char","short","int","long","float","double","signed","unsigned",
+            "_Bool","_Complex","_Imaginary","struct","union","enum"
+        };
+        const bool continuesSpecifiers =
+            (next.kind() == TokenKind::Keyword && declSpecKeywords.count(next.lexeme())) ||
+            (next.kind() == TokenKind::Identifier && specs.typeSpecifiers.empty() &&
+             typedef_names.count(next.lexeme()));
+        if (continuesSpecifiers) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "attribute specifier is not allowed between declaration specifiers";
+            d.span = *midAttrSpan;
+            d.hint = "place __attribute__((...)) before the declaration specifiers, after them, or after the declarator";
+            diagnostics.push_back(std::move(d));
+            while (auto p = lex.peek()) {
+                if (p->kind() == TokenKind::Punctuator && p->lexeme() == ";") { lex.next(); break; }
+                if (p->kind() == TokenKind::Punctuator && p->lexeme() == "{") break;
+                lex.next();
+            }
+            return nullptr;
+        }
     }
 
     // Handle _Static_assert (C 6.7.10): create a StaticAssert external node so
@@ -1153,6 +1762,15 @@ ExternalDeclPtr Parser::parseExternalDecl() {
         auto more = parseGnuAttributeSpecifierList();
         gnuAttrs.insert(gnuAttrs.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     }
+    // #336: a wvmcc_memspace(N) in any of the three positions claims the
+    // typedef-name(s) this declaration introduces (recordTypedef).
+    const auto memspaceClaim = declarationMemspace(
+        gnuAttrs, specs, decl ? decl->span : (lex.peek() ? lex.peek()->span : wvmcc::SourceSpan{}));
+    pendingTypedefMemspace_ = memspaceClaim.value;
+    struct PendingClaimReset {
+        std::optional<uint8_t> &p;
+        ~PendingClaimReset() { p.reset(); }
+    } pendingClaimReset{pendingTypedefMemspace_};
 
     // Early constraint check: storage-class specifiers 'auto' and 'register' are invalid
     // in external declarations (C standard 6.9). Emit parser diagnostics (constraint).
@@ -1188,6 +1806,28 @@ ExternalDeclPtr Parser::parseExternalDecl() {
         }
         return false;
     };
+
+    // #324 (G2): `F g { … }` with F a typedef of function type. 6.9.1p2: the
+    // declarator of a function definition must itself give the function type
+    // (footnote 162: it cannot be inherited from a typedef). Report it at the
+    // name and parse the body, so that it does not end in a cascade.
+    if (decl && decl->kind == Declarator::Kind::Identifier && !containsFunction(decl)
+        && lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
+        bool viaFunctionTypedef = false;
+        for (const auto &ts : specs.typeSpecifiers)
+            if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::TypedefName
+                && function_typedefs.count(ts.text)) viaFunctionTypedef = true;
+        if (viaFunctionTypedef) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "function definition declares '" + name
+                + "' with a typedef of function type; the declarator must have a parameter list (C17 6.9.1p2)";
+            d.span = decl->nameSpan.value_or(decl->span);
+            diagnostics.push_back(std::move(d));
+            (void)parseFunctionDef(specs, decl);   // consume the body
+            return nullptr;
+        }
+    }
 
     if (decl && containsFunction(decl)) {
         if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
@@ -1298,6 +1938,7 @@ ExternalDeclPtr Parser::parseExternalDecl() {
                 // ExternalDecl per declarator (first returned, rest queued).
                 auto decls = parseInitDeclaratorList(specs, decl);
                 if (decls.empty()) return nullptr;
+                diagnoseClaimedTypedefList(memspaceClaim, decls.size(), decls[1 % decls.size()]->span);
                 ExternalDeclPtr firstExt = nullptr;
                 for (size_t i = 0; i < decls.size(); ++i) {
                     auto& d = decls[i];
@@ -1327,21 +1968,11 @@ ExternalDeclPtr Parser::parseExternalDecl() {
     if (decl) {
         auto decls = parseInitDeclaratorList(specs, decl);
         if (decls.empty()) return nullptr;
+        diagnoseClaimedTypedefList(memspaceClaim, decls.size(), decls[1 % decls.size()]->span);
         ExternalDeclPtr firstExt = nullptr;
         for (size_t i = 0; i < decls.size(); ++i) {
             auto& d = decls[i];
             if (i == 0) d->gnuAttributes = std::move(gnuAttrs);
-            // If this declaration has static/thread storage duration, its initializer
-            // expressions must be constant expressions or string literals (C 6.7.9 constraint 4).
-            if (d->initializer.has_value() && (specs.hasStorage(StorageClass::Static) || specs.hasStorage(StorageClass::ThreadLocal))) {
-                if (!initializerIsConstant(*d->initializer)) {
-                    wvmcc::Diagnostic diag;
-                    diag.severity = wvmcc::Diagnostic::Severity::Error;
-                    diag.message = "initializer for object with static storage duration must be constant expression or string literal";
-                    diag.span = d->span;
-                    diagnostics.push_back(std::move(diag));
-                }
-            }
             // For object declarations with internal linkage (static): tentative/definitive semantics
             std::string nm = d->declarator ? d->declarator->id.name : std::string();
             if (!nm.empty() && specs.hasStorage(StorageClass::Static)) {
@@ -1425,6 +2056,11 @@ FunctionDefPtr Parser::parseFunctionDef(const DeclarationSpecifiers& specs, cons
         }
         if (!cur->inner.has_value()) break;
     }
+    // A parameter's scope is the function body (6.2.1p4), so a parameter
+    // hides an enumeration constant of the same name there (#173). The guard
+    // restores the outer view once the body is parsed.
+    EnumScopeGuard _enumGuard{*this};
+    for (const auto &prm : f->params) hideEnumConstant(declaratorIdentName(prm.declarator));
     f->body = parseCompoundBody();
     // 6.8.6.1p1: the identifier in a goto shall name a label located somewhere
     // in the enclosing function. Labels have function scope, so they are all
@@ -1447,9 +2083,14 @@ FunctionDefPtr Parser::parseFunctionDef(const DeclarationSpecifiers& specs, cons
 DeclarationPtr Parser::parseDeclaration(const DeclarationSpecifiers& specs, const std::string &name) {
     auto decl = make_ast<Declaration>();
     decl->specifiers = specs;
+    // The declarator is synthesized from a bare name here, so there is no
+    // declarator token to take a span from; the token at hand is the closest
+    // location available, and without it Semantic reports this declaration at 0:0.
+    if (auto st = lex.peek()) decl->span = st->span;
     if (!name.empty()) {
         auto d = make_ast<Declarator>();
         d->id.name = name;
+        d->span = decl->span;
         decl->declarator = d;
     }
 
@@ -1500,7 +2141,8 @@ DeclarationPtr Parser::parseDeclaration(const DeclarationSpecifiers& specs, cons
 DeclarationPtr Parser::parseDeclaration(const DeclarationSpecifiers& specs, const DeclaratorPtr &declr) {
     auto decl = make_ast<Declaration>();
     decl->specifiers = specs;
-    if (declr) decl->declarator = declr;
+    if (declr) { decl->declarator = declr; decl->span = declr->span; }
+    else if (auto st = lex.peek()) decl->span = st->span;
 
     while (auto p = lex.peek()) {
         if (p->kind() == TokenKind::Punctuator && p->lexeme() == ";") { lex.next(); break; }
@@ -1548,6 +2190,11 @@ std::vector<DeclarationPtr> Parser::parseInitDeclaratorList(const DeclarationSpe
         auto decl = make_ast<Declaration>();
         decl->specifiers = specs;
         decl->declarator = cur;
+        if (cur) decl->span = cur->span; // else Semantic's checks report at 0:0
+        // The declared name's scope begins just after its declarator
+        // (6.2.1p7), so from here on it hides any enumeration constant of the
+        // same name — in its own initializer and in later declarators too.
+        if (cur) hideEnumConstant(declaratorIdentName(cur));
         // optional `= initializer` (assignment-expression or brace-list; both
         // stop at a top-level comma, so they don't swallow the next declarator)
         if (auto p = lex.peek(); p && p->kind() == TokenKind::Punctuator && p->lexeme() == "=") {
@@ -1571,9 +2218,19 @@ std::vector<DeclarationPtr> Parser::parseInitDeclaratorList(const DeclarationSpe
         break;
     }
     // consume the terminating ';' (skip any stray tokens up to it for recovery)
+    // #327: a stray token there is a syntax error, reported once per declaration.
+    bool strayReported = false;
     while (auto p = lex.peek()) {
         if (p->kind() == TokenKind::Punctuator && p->lexeme() == ";") { lex.next(); break; }
         if (p->kind() == TokenKind::Punctuator && p->lexeme() == "}") break; // don't cross block end
+        if (!strayReported) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "expected ';' after declaration";
+            d.span = p->span;
+            diagnostics.push_back(std::move(d));
+            strayReported = true;
+        }
         lex.next();
     }
     return out;
@@ -1600,12 +2257,16 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
         std::unordered_set<std::string> names;
         std::unordered_map<std::string, std::vector<DeclarationSpecifiers::SimpleTypeSpecifier>> simple;
         std::unordered_map<std::string, std::shared_ptr<StructOrUnionSpecifier>> structs;
+        std::unordered_map<std::string, TypeQualifier> simpleQual;
+        std::unordered_map<std::string, uint8_t> simpleMemspace;   // #336
         ~TypedefScopeGuard() {
             p.typedef_names = std::move(names);
             p.typedef_simple = std::move(simple);
             p.typedef_struct = std::move(structs);
+            p.typedef_simple_qual = std::move(simpleQual);
+            p.typedef_simple_memspace = std::move(simpleMemspace);
         }
-    } _tdGuard{*this, typedef_names, typedef_simple, typedef_struct};
+    } _tdGuard{*this, typedef_names, typedef_simple, typedef_struct, typedef_simple_qual, typedef_simple_memspace};
     // Scoped struct/union/enum tag shadowing (6.7.2.3p4,p5): snapshot the tag
     // registries on block entry and restore them on exit, so a tag (re)declared
     // inside this block does not leak out and the outer tag's meaning is
@@ -1621,6 +2282,9 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
             p.enum_tag_registry = std::move(enums);
         }
     } _tagGuard{*this, tag_registry, tag_registry_depth, enum_tag_registry};
+    // Enumeration constants declared in this block, and names this block
+    // declares that hide outer ones, last only until the block ends (#173).
+    EnumScopeGuard _enumGuard{*this};
     std::vector<BlockItemPtr> body;
     // Forward-progress guard (#92): some malformed or not-yet-supported
     // constructs cause a statement-parsing path to return without consuming any
@@ -1632,7 +2296,9 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
     // not unique across macro expansion / includes.)
     std::size_t prevConsumed = lex.consumed();
     bool sawPrev = false;
-    while (auto p = lex.peek()) {
+    while (true) {
+        auto p = lex.peek();
+        if (!p) { diagnoseMissingCloseBrace(); break; }   // #203
         if (p->kind() == TokenKind::Punctuator && p->lexeme() == "}") { lex.next(); break; }
 
         if (sawPrev && lex.consumed() == prevConsumed) {
@@ -1696,55 +2362,14 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
             continue;
         }
 
-        // case / default labels (only valid inside switch but we parse them here)
-        if (p->kind() == TokenKind::Keyword && p->lexeme() == "case") {
-            // consume 'case'
-            lex.next();
-            // parse constant/conditional expression (enum constants fold here
-            // even at block scope — see ConstExprContext).
-            ExprPtr val;
-            { ConstExprContext _cec(*this); val = parseConditionalExpression(); }
-            // expect ':'
-            if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ":")) {
-                if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ':' after case expression"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
-            } else lex.next();
-            // ensure we're inside a switch
-            bool inSwitch = false;
-            for (auto it = stmt_context_stack.rbegin(); it != stmt_context_stack.rend(); ++it) { if (*it == Stmt::Kind::Switch) { inSwitch = true; break; } }
-            if (!inSwitch) {
-                wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "'case' label not within a switch"; if (p) d.span = p->span; diagnostics.push_back(std::move(d));
-            }
-            // parse the statement following the case label
-            StmtPtr sub = parseStmt();
-            auto cs = make_ast<CaseStmt>();
-            cs->value = val;
-            cs->stmt = sub;
-            cs->kind = Stmt::Kind::Case;
-            cs->span = val ? val->span : SourceSpan{};
+        // case / default labels (only valid inside switch but we parse them here).
+        // The label itself and its sub-statement are built by parseStmt, which
+        // is also the path taken when one label directly follows another
+        // (`case 1: case 2: stmt;` — 6.8.1, an empty labeled-statement).
+        if (p->kind() == TokenKind::Keyword && (p->lexeme() == "case" || p->lexeme() == "default")) {
+            StmtPtr st = parseStmt();
             auto bi = make_ast<BlockItem>();
-            bi->item = std::static_pointer_cast<Stmt>(cs);
-            body.push_back(bi);
-            continue;
-        }
-
-        if (p->kind() == TokenKind::Keyword && p->lexeme() == "default") {
-            // ensure we're inside a switch
-            bool inSwitch = false;
-            for (auto it = stmt_context_stack.rbegin(); it != stmt_context_stack.rend(); ++it) { if (*it == Stmt::Kind::Switch) { inSwitch = true; break; } }
-            if (!inSwitch) {
-                wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "'default' label not within a switch"; if (p) d.span = p->span; diagnostics.push_back(std::move(d));
-            }
-            lex.next();
-            if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ":")) {
-                if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ':' after default"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
-            } else lex.next();
-            StmtPtr sub = parseStmt();
-            auto ds = make_ast<DefaultStmt>();
-            ds->stmt = sub;
-            ds->kind = Stmt::Kind::Default;
-            ds->span = sub ? sub->span : SourceSpan{};
-            auto bi = make_ast<BlockItem>();
-            bi->item = std::static_pointer_cast<Stmt>(ds);
+            bi->item = st;
             body.push_back(bi);
             continue;
         }
@@ -1764,21 +2389,46 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
             // attempt to parse declaration specifiers; if none found, treat as statement
             auto specs = parseDeclarationSpecifiers();
             if (!specs.empty()) {
+                diagnoseUnknownTypeName(specs);   // #175: `typedef undeclared_t alias_t;`
+                // #336: attributes between the declaration specifiers and the
+                // declarator, as at file scope (`typedef uint64_t
+                // __attribute__((wvmcc_memspace(4))) W;`).
+                std::vector<GnuAttribute> declrAttrs = parseGnuAttributeSpecifierList();
                 DeclaratorPtr maybeDeclr = nullptr;
                 if (lex.peek() && (lex.peek()->kind() == TokenKind::Identifier || (lex.peek()->kind() == TokenKind::Punctuator && (lex.peek()->lexeme() == "(" || lex.peek()->lexeme() == "*")))) {
                     maybeDeclr = parseDeclarator();
                 }
+                // #323: attributes after the declarator, as at file scope, so
+                // Semantic sees a block-scope wvmcc_memidx (and rejects it).
+                if (maybeDeclr) {
+                    auto more = parseGnuAttributeSpecifierList();
+                    declrAttrs.insert(declrAttrs.end(), std::make_move_iterator(more.begin()),
+                                      std::make_move_iterator(more.end()));
+                }
+                // #336: the typedef-name(s) declared here take a wvmcc_memspace(N) claim.
+                const auto memspaceClaim = declarationMemspace(
+                    declrAttrs, specs, maybeDeclr ? maybeDeclr->span : (lex.peek() ? lex.peek()->span : wvmcc::SourceSpan{}));
+                pendingTypedefMemspace_ = memspaceClaim.value;
+                struct PendingClaimReset {
+                    std::optional<uint8_t> &p;
+                    ~PendingClaimReset() { p.reset(); }
+                } pendingClaimReset{pendingTypedefMemspace_};
                 // Type-only declaration (e.g. `struct S { … };`) keeps the old
                 // single-node path; a declarator starts an init-declarator-list
                 // so `int x, y;` yields one BlockItem per declarator.
                 if (!maybeDeclr) {
                     auto decl = parseDeclaration(specs, maybeDeclr);
+                    if (decl && !declrAttrs.empty()) decl->gnuAttributes = std::move(declrAttrs);
                     auto bi = make_ast<BlockItem>();
                     bi->item = decl;
                     body.push_back(bi);
                     continue;
                 }
-                for (auto& decl : parseInitDeclaratorList(specs, maybeDeclr)) {
+                auto blockDecls = parseInitDeclaratorList(specs, maybeDeclr);
+                if (!blockDecls.empty())
+                    diagnoseClaimedTypedefList(memspaceClaim, blockDecls.size(), blockDecls[1 % blockDecls.size()]->span);
+                for (auto& decl : blockDecls) {
+                    if (!declrAttrs.empty() && decl) decl->gnuAttributes = std::move(declrAttrs);
                     auto bi = make_ast<BlockItem>();
                     bi->item = decl;
                     // An object/function declaration whose name matches an
@@ -1793,6 +2443,8 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
                         const std::string &nm = decl->declarator->id.name;
                         typedef_names.erase(nm);
                         typedef_simple.erase(nm);
+                        typedef_simple_qual.erase(nm);
+                        typedef_simple_memspace.erase(nm);   // #336
                         typedef_struct.erase(nm);
                     }
                     // C 6.7.9 constraint 5: if declaration has block scope and the identifier has
@@ -1849,65 +2501,12 @@ std::vector<BlockItemPtr> Parser::parseCompoundBody() {
                 bi->item = std::static_pointer_cast<Stmt>(ls);
                 body.push_back(bi);
                 continue;
-            } else {
-                // not a label: we consumed an identifier that may start an expression -> rebuild as identifier expression
-                auto idexpr = make_ast<IdentifierExpr>();
-                idexpr->span = idtok.span;
-                idexpr->name = idtok.lexeme();
-                idexpr->kind = Expr::Kind::Ident;
-                // Continue parsing as a full expression with idexpr as the already-parsed LHS.
-                // applyPostfixSuffix handles calls, indexing, member access; then we continue
-                // through the assignment/binary hierarchy via parseAssignmentExpression-like logic.
-                // We approximate by applying postfix then checking for assignment operators.
-                ExprPtr lhs = applyPostfixSuffix(idexpr);
-                // Handle assignment: lhs = rhs
-                if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
-                    std::string op = lex.peek()->lexeme();
-                    if (op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" ||
-                        op == "%=" || op == "<<=" || op == ">>=" || op == "&=" || op == "|=" || op == "^=") {
-                        lex.next();
-                        ExprPtr rhs = parseAssignmentExpression();
-                        auto be = make_ast<BinaryExpr>();
-                        be->op = op; be->lhs = lhs; be->rhs = rhs;
-                        be->kind = Expr::Kind::Binary; be->span = lhs->span;
-                        lhs = be;
-                    } else if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
-                               op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" ||
-                               op == "&&" || op == "||" || op == "&" || op == "|" || op == "^" ||
-                               op == "<<" || op == ">>" || op == ",") {
-                        // binary op: parse rhs as assignment-expression then build binary node
-                        lex.next();
-                        ExprPtr rhs = parseAssignmentExpression();
-                        auto be = make_ast<BinaryExpr>();
-                        be->op = op; be->lhs = lhs; be->rhs = rhs;
-                        be->kind = Expr::Kind::Binary; be->span = lhs->span;
-                        lhs = be;
-                    }
-                }
-                // Comma operator (6.5.17): the identifier-started expression may
-                // be the first operand of a comma expression, e.g.
-                // `n = 0, f(), n += 3;`. Without this the trailing
-                // `, assignment-expression` items are left unconsumed.
-                while (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==",") {
-                    lex.next();
-                    ExprPtr rhs = parseAssignmentExpression();
-                    auto be = make_ast<BinaryExpr>();
-                    be->op = ","; be->lhs = lhs; be->rhs = rhs;
-                    be->kind = Expr::Kind::Binary; be->span = lhs->span;
-                    if (rhs) be->span.end = rhs->span.end;
-                    lhs = be;
-                }
-                ExprPtr finalExpr = lhs;
-                if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==";") lex.next();
-                auto es = make_ast<ExprStmt>();
-                es->expr = finalExpr;
-                es->kind = Stmt::Kind::Expr;
-                es->span = finalExpr ? finalExpr->span : SourceSpan{};
-                auto bi = make_ast<BlockItem>();
-                bi->item = std::static_pointer_cast<Stmt>(es);
-                body.push_back(bi);
-                continue;
             }
+            // Not a label: give the identifier back and parse the statement as
+            // the expression statement below, as parseStmt does, so it gets
+            // the full precedence and associativity of 6.5 (#185) and the
+            // enumeration-constant fold in parsePrimary (#173).
+            lex.pushBack(idtok);
         }
 
         // default: expression statement
@@ -1963,7 +2562,7 @@ StmtPtr Parser::parseStmt() {
             if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after if"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
         } else lex.next();
         ExprPtr cond = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+        expectClose(")");   // #217
         StmtPtr thenS = parseStmt();
         std::optional<StmtPtr> elseS;
         if (lex.peek() && lex.peek()->kind() == TokenKind::Keyword && lex.peek()->lexeme() == "else") {
@@ -1986,7 +2585,7 @@ StmtPtr Parser::parseStmt() {
             if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after switch"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
         } else lex.next();
         ExprPtr cond = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+        expectClose(")");   // #217
         // push switch context so case/default checks work
         stmt_context_stack.push_back(Stmt::Kind::Switch);
         StmtPtr body = parseStmt();
@@ -2006,7 +2605,7 @@ StmtPtr Parser::parseStmt() {
             if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after while"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
         } else lex.next();
         ExprPtr cond = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+        expectClose(")");   // #217
         stmt_context_stack.push_back(Stmt::Kind::While);
         StmtPtr body = parseStmt();
         stmt_context_stack.pop_back();
@@ -2031,7 +2630,7 @@ StmtPtr Parser::parseStmt() {
             if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after while"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
         } else lex.next();
         ExprPtr cond = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+        expectClose(")");   // #217
         if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==";") lex.next();
         auto ds = make_ast<DoWhileStmt>();
         ds->body = body;
@@ -2048,30 +2647,55 @@ StmtPtr Parser::parseStmt() {
             if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after for"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
         } else lex.next();
         auto fs = make_ast<ForStmt>();
+        // A for statement is a block (6.8.5p5): a name its clause-1 declares
+        // hides an enumeration constant only until the statement ends (#173).
+        EnumScopeGuard _enumGuard{*this};
         // clause-1: either declaration or expressionopt
         if (lex.peek() && (lex.peek()->kind() == TokenKind::Keyword || lex.peek()->kind() == TokenKind::Identifier)) {
             auto specs = parseDeclarationSpecifiers();
             if (!specs.empty()) {
-                std::string name;
-                if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) { name = lex.peek()->lexeme(); lex.next(); }
-                auto decl = parseDeclaration(specs, name);
-                auto bi = make_ast<BlockItem>();
-                bi->item = decl;
-                fs->init = bi;
+                // A full declaration (6.8.5p3), parsed as at block scope: any
+                // declarator (`*p`, `a[2]`, `*const t`) and an init-declarator
+                // list, one Declaration per declarator (#174 c). Hiding an
+                // enumeration constant of the same name happens per declarator
+                // in parseInitDeclaratorList.
+                DeclaratorPtr first = nullptr;
+                if (lex.peek() && (lex.peek()->kind() == TokenKind::Identifier
+                                   || (lex.peek()->kind() == TokenKind::Punctuator
+                                       && (lex.peek()->lexeme() == "(" || lex.peek()->lexeme() == "*")))) {
+                    first = parseDeclarator();
+                }
+                std::vector<DeclarationPtr> decls;
+                if (first) decls = parseInitDeclaratorList(specs, first);
+                else decls.push_back(parseDeclaration(specs, first));
+                for (auto& decl : decls) {
+                    auto bi = make_ast<BlockItem>();
+                    bi->item = decl;
+                    fs->init.push_back(bi);
+                }
             } else {
                 // expressionopt
                 if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ";")) {
                     auto expr = parseExpression();
                     auto es = make_ast<ExprStmt>(); es->expr = expr; es->kind = Stmt::Kind::Expr; es->span = expr?expr->span:SourceSpan{};
                     auto bi = make_ast<BlockItem>(); bi->item = std::static_pointer_cast<Stmt>(es);
-                    fs->init = bi;
+                    fs->init.push_back(bi);
                 }
                 if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==";") {
                     lex.next();
                 }
             }
         } else {
-            // empty init (immediately semicolon expected)
+            // #210: an expression clause-1 that starts with neither a keyword
+            // nor an identifier (`(void)n`, `(n) = 0`, `++n`, `*p = 0`, `0`,
+            // `-n`), or an empty one. 6.8.5.3 puts no limit on how the
+            // expression starts.
+            if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ";")) {
+                auto expr = parseExpression();
+                auto es = make_ast<ExprStmt>(); es->expr = expr; es->kind = Stmt::Kind::Expr; es->span = expr?expr->span:SourceSpan{};
+                auto bi = make_ast<BlockItem>(); bi->item = std::static_pointer_cast<Stmt>(es);
+                fs->init.push_back(bi);
+            }
             if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==";") lex.next();
         }
 
@@ -2085,7 +2709,7 @@ StmtPtr Parser::parseStmt() {
         if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
             fs->step = parseExpression();
         }
-        if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==")") lex.next();
+        expectClose(")");   // #217
         stmt_context_stack.push_back(Stmt::Kind::For);
         fs->body = parseStmt();
         stmt_context_stack.pop_back();
@@ -2125,6 +2749,7 @@ StmtPtr Parser::parseStmt() {
 
     // goto
     if (p->kind() == TokenKind::Keyword && p->lexeme() == "goto") {
+        const SourceSpan gotoSpan = p->span;   // #297: diagnosed at the keyword
         lex.next();
         std::string label;
         SourceSpan labspan{};
@@ -2132,7 +2757,60 @@ StmtPtr Parser::parseStmt() {
         if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()==";") lex.next();
         // record goto for later validation
         gotos_in_current_function.push_back({label, labspan});
-        auto g = make_ast<GotoStmt>(); g->label = label; g->kind = Stmt::Kind::Goto; return std::static_pointer_cast<Stmt>(g);
+        auto g = make_ast_with_span<GotoStmt>(gotoSpan); g->label = label; g->kind = Stmt::Kind::Goto; return std::static_pointer_cast<Stmt>(g);
+    }
+
+    // case / default labels in statement position (6.8.1). A label's
+    // sub-statement is itself a statement, so `case 1: case 2: stmt;` and
+    // `case 1: default: stmt;` nest here — the empty labeled-statement idiom
+    // for grouping values. parseCompoundBody delegates both forms to this path.
+    if (p->kind() == TokenKind::Keyword && p->lexeme() == "case") {
+        const SourceSpan caseSpan = p->span;   // #297
+        lex.next();
+        // parse constant/conditional expression (enum constants fold here
+        // even at block scope — see ConstExprContext).
+        ExprPtr val;
+        { ConstExprContext _cec(*this); val = parseConditionalExpression(); }
+        // expect ':'
+        if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ":")) {
+            if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ':' after case expression"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+        } else lex.next();
+        // ensure we're inside a switch
+        bool inSwitch = false;
+        for (auto it = stmt_context_stack.rbegin(); it != stmt_context_stack.rend(); ++it) { if (*it == Stmt::Kind::Switch) { inSwitch = true; break; } }
+        if (!inSwitch) {
+            wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "'case' label not within a switch"; d.span = p->span; diagnostics.push_back(std::move(d));
+        }
+        // parse the statement following the case label
+        StmtPtr sub = parseStmt();
+        auto cs = make_ast<CaseStmt>();
+        cs->value = val;
+        cs->stmt = sub;
+        cs->kind = Stmt::Kind::Case;
+        cs->span = val ? val->span : SourceSpan{};
+        cs->keywordSpan = caseSpan;
+        return std::static_pointer_cast<Stmt>(cs);
+    }
+
+    if (p->kind() == TokenKind::Keyword && p->lexeme() == "default") {
+        const SourceSpan defaultSpan = p->span;   // #297
+        // ensure we're inside a switch
+        bool inSwitch = false;
+        for (auto it = stmt_context_stack.rbegin(); it != stmt_context_stack.rend(); ++it) { if (*it == Stmt::Kind::Switch) { inSwitch = true; break; } }
+        if (!inSwitch) {
+            wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "'default' label not within a switch"; d.span = p->span; diagnostics.push_back(std::move(d));
+        }
+        lex.next();
+        if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ":")) {
+            if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ':' after default"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+        } else lex.next();
+        StmtPtr sub = parseStmt();
+        auto ds = make_ast<DefaultStmt>();
+        ds->stmt = sub;
+        ds->kind = Stmt::Kind::Default;
+        ds->span = sub ? sub->span : SourceSpan{};
+        ds->keywordSpan = defaultSpan;
+        return std::static_pointer_cast<Stmt>(ds);
     }
 
     // labeled-statement in sub-statement position (6.8.1): `ident : statement`,
@@ -2176,6 +2854,58 @@ StmtPtr Parser::parseStmt() {
 
 
 // Simple primary expression parser: integer, identifier, string
+// An identifier in an expression: an enumeration constant visible here is
+// folded to an integer literal, anything else becomes an IdentifierExpr.
+// parsePrimary and the expression-statement path in parseCompoundBody (which
+// consumes a leading identifier to rule out a label) both come here, so an
+// enumerator at the start of a statement folds like any other use (#173).
+ExprPtr Parser::identifierOrEnumConstant(const Token &tok) {
+    // An enumeration constant has type int and is itself an integer
+    // constant (6.4.4.3 / 6.6p6). Fold it to its value so it is usable in
+    // constant expressions (_Static_assert, case labels, array bounds)
+    // that are evaluated before semantic analysis runs.
+    auto ec = enum_constants.find(tok.lexeme());
+    // Inside a function or a parameter list, an array bound or an
+    // enumerator's value folds an enumeration constant by scope (#173):
+    // scoped_enum_constants drops a name a local declaration or a
+    // parameter has hidden, so `int N = 5; int a[N];` and
+    // `int f(int N, int a[2][N])` keep N a variable.
+    // An enumerator declared in a block (#173) folds wherever it is in
+    // scope, so its value never depends on codegen's file-scope table.
+    std::optional<long long> folded;
+    if (scopedFoldActive()) {
+        auto sc = scoped_enum_constants.find(tok.lexeme());
+        if (sc != scoped_enum_constants.end()) folded = sc->second;
+    } else if (auto be = block_enum_constants.find(tok.lexeme()); blockDepth > 0 && be != block_enum_constants.end()) {
+        folded = be->second;
+    } else if ((blockDepth == 0 || constExprDepth > 0) && ec != enum_constants.end()) {
+        folded = ec->second;
+    }
+    if (folded.has_value()) {
+        auto il = make_ast<IntegerLiteral>();
+        il->span = tok.span;
+        il->value = *folded;
+        il->raw = tok.lexeme();
+        il->isUnsigned = false;
+        il->kind = Expr::Kind::Integer;
+        // #267: a block enumerator's value may be recomputed by the semantic
+        // pass, which then rewrites this literal.
+        if (blockDepth > 0 && block_enum_constants.count(tok.lexeme())) {
+            auto bu = block_enum_uses.find(tok.lexeme());
+            if (bu != block_enum_uses.end() && bu->second) bu->second->push_back(il);
+        } else if (auto fu = file_enum_uses.find(tok.lexeme()); fu != file_enum_uses.end() && fu->second) {
+            // #255: likewise for a file-scope enumerator.
+            fu->second->push_back(il);
+        }
+        return il;
+    }
+    auto id = make_ast<IdentifierExpr>();
+    id->span = tok.span;
+    id->name = tok.lexeme();
+    id->kind = Expr::Kind::Ident;
+    return id;
+}
+
 ExprPtr Parser::parsePrimary() {
     auto t = lex.peek();
     if (!t) return nullptr;
@@ -2247,7 +2977,19 @@ ExprPtr Parser::parsePrimary() {
         cl->span = tok.span;
         // Extract the decoded numeric value out of the CharacterToken variant.
         if (auto* ct = std::get_if<CharacterToken>(&tok.v)) {
-            cl->value = (char)(ct->info.value & 0xff);
+            // #292: the lexer's value is already the int value of an unprefixed
+            // constant: a single byte as (int)(char), several bytes packed
+            // (docs/spec.md).
+            cl->value = static_cast<std::int32_t>(ct->info.value);
+            // #168: a prefixed constant keeps its whole code unit and its type.
+            using RT = CharacterInfo::ResolvedType;
+            switch (ct->info.resolved) {
+            case RT::WChar:  cl->prefix = 'L'; break;
+            case RT::Char16: cl->prefix = 'u'; break;
+            case RT::Char32: cl->prefix = 'U'; break;
+            default: break;
+            }
+            if (cl->prefix) cl->wvalue = ct->info.value;
         }
         cl->kind = Expr::Kind::Char;
         return cl;
@@ -2277,7 +3019,11 @@ ExprPtr Parser::parsePrimary() {
         // 4.94e-324) underflows to ERANGE, which std::stod reports by *throwing*
         // out_of_range — the old catch then silently produced 0.0. strtod returns
         // the correctly-rounded (subnormal) value and merely sets errno.
-        fl->value = std::strtod(body.c_str(), nullptr);
+        // #292: a float constant is converted straight to float with strtof;
+        // strtod then a cast to float rounds twice and misses the nearest
+        // float for a value just above the midpoint of two (6.4.4.2p3).
+        fl->value = isFloat ? static_cast<double>(std::strtof(body.c_str(), nullptr))
+                            : std::strtod(body.c_str(), nullptr);
         fl->isFloat = isFloat;
         fl->kind = Expr::Kind::Float;
         return fl;
@@ -2299,6 +3045,7 @@ ExprPtr Parser::parsePrimary() {
         auto specs = parseDeclarationSpecifiers();
         int ptrDepth = parseAbstractPointerDepth();
         std::vector<ExprPtr> dims; parseAbstractArrayDims(dims);
+        diagnoseVMTypeName(dims, nullptr);
         auto structType = buildTypeNameNode(specs, ptrDepth, dims);
         if (!acceptPunct(",")) {
             wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
@@ -2321,7 +3068,7 @@ ExprPtr Parser::parsePrimary() {
         while (lex.peek() && !(lex.peek()->kind() == TokenKind::Punctuator
                                && lex.peek()->lexeme() == ")"))
             lex.next();
-        acceptPunct(")");
+        expectClose(")");   // #217
         auto off = ConstExprEvaluator::structMemberOffset(structType, member);
         auto il = make_ast<IntegerLiteral>();
         il->kind = Expr::Kind::Integer;
@@ -2339,31 +3086,19 @@ ExprPtr Parser::parsePrimary() {
     }
     if (t->kind() == TokenKind::Identifier) {
         auto tok = *lex.next();
-        // An enumeration constant has type int and is itself an integer
-        // constant (6.4.4.3 / 6.6p6). Fold it to its value so it is usable in
-        // constant expressions (_Static_assert, case labels, array bounds)
-        // that are evaluated before semantic analysis runs.
-        auto ec = enum_constants.find(tok.lexeme());
-        if ((blockDepth == 0 || constExprDepth > 0) && ec != enum_constants.end()) {
-            auto il = make_ast<IntegerLiteral>();
-            il->span = tok.span;
-            il->value = ec->second;
-            il->raw = tok.lexeme();
-            il->isUnsigned = false;
-            il->kind = Expr::Kind::Integer;
-            return il;
-        }
-        auto id = make_ast<IdentifierExpr>();
-        id->span = tok.span;
-        id->name = tok.lexeme();
-        id->kind = Expr::Kind::Ident;
-        return id;
+        return identifierOrEnumConstant(tok);
     }
     if (t->kind() == TokenKind::StringLiteral) {
         auto tok = *lex.next();
         auto sl = make_ast<StringLiteral>();
         sl->span = tok.span;
         sl->value = tok.lexeme();
+        // #168: element type from the prefix (u8 elements are char).
+        if (auto* st = std::get_if<StringLiteralToken>(&tok.v)) {
+            if (st->prefix == "u") { sl->prefix = 'u'; sl->elemSize = 2; }
+            else if (st->prefix == "U") { sl->prefix = 'U'; sl->elemSize = 4; }
+            else if (st->prefix == "L") { sl->prefix = 'L'; sl->elemSize = 4; }
+        }
         sl->kind = Expr::Kind::String;
         return sl;
     }
@@ -2410,7 +3145,9 @@ ExprPtr Parser::parsePrimary() {
                 if (lex.peek()) {
                     auto u = lex.peek();
                     if (u->kind() == TokenKind::Keyword) {
-                        static const std::unordered_set<std::string> types = {"void","char","short","int","long","float","double","signed","unsigned","_Bool","_Complex","_Imaginary","struct","union","enum"};
+                        // #320: a specifier-qualifier-list may start with a
+                        // type qualifier (`const int: …`, 6.7.7p1).
+                        static const std::unordered_set<std::string> types = {"void","char","short","int","long","float","double","signed","unsigned","_Bool","_Complex","_Imaginary","struct","union","enum","const","volatile","restrict","_Atomic"};
                         if (types.count(u->lexeme())) isTypeNameStart = true;
                     } else if (u->kind() == TokenKind::Identifier) {
                         if (typedef_names.count(u->lexeme())) isTypeNameStart = true;
@@ -2422,13 +3159,42 @@ ExprPtr Parser::parsePrimary() {
                     // try to recover by consuming token
                     lex.next();
                 } else {
+                    const auto assocStart = lex.peek()->span;   // #295
                     auto specs = parseDeclarationSpecifiers();
                     // A _Generic association type-name may carry an abstract
                     // declarator (`int *: …`, `int[4]: …`); build the full type
                     // so pointer/array associations match their controlling type.
-                    int ptrDepth = parseAbstractPointerDepth();
+                    auto assocTypeName = std::make_shared<TypeNameDecl>();   // #263
+                    assocTypeName->span = assocStart;   // #332
+                    int ptrDepth = parseAbstractPointerDepth(&assocTypeName->leadingPointers);
+                    // #263: a parenthesized abstract declarator, `int (*)(int)`,
+                    // parsed as sizeof's is. `tn` below folds it into one
+                    // pointer; Semantic replaces that with the type it names
+                    // (typeOfExpr, GenericSelection).
+                    DeclaratorPtr absDecl;
+                    if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
+                        absDecl = parseDeclarator();
+                        if (declaratorContainsPointer(absDecl) && ptrDepth == 0) ptrDepth = 1;
+                    }
                     std::vector<ExprPtr> arrayDims;
-                    parseAbstractArrayDims(arrayDims);
+                    std::vector<SourceSpan> starDims;   // #296: `[*]` keeps this message
+                    parseAbstractArrayDims(arrayDims, &starDims);
+                    // #295: 6.5.1.1p2, an association's type shall not be
+                    // variably modified; reported at the type name.
+                    bool vmDim = !starDims.empty();
+                    for (const auto &dim : arrayDims)
+                        if (dim && !ConstExprEvaluator::isIntegerConstantExpr(dim)) vmDim = true;
+                    auto vmLayer = ConstExprEvaluator::findVariablyModifiedLayer(absDecl);
+                    if (vmDim || (vmLayer && !vmLayer->inParam)) {
+                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+                        d.message = "'_Generic' association has a variably modified type (C17 6.5.1.1p2)";
+                        d.span = assocStart;
+                        diagnostics.push_back(std::move(d));
+                    } else {
+                        diagnoseVMTypeName(arrayDims, absDecl);
+                    }
+                    assocTypeName->specs = specs;
+                    assocTypeName->absDecl = absDecl;
                     auto tn = buildTypeNameNode(specs, ptrDepth, arrayDims);
                     if (!tn) { tn = make_ast<TypeNode>(); tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
                     // expect ':'
@@ -2437,6 +3203,8 @@ ExprPtr Parser::parsePrimary() {
                     } else lex.next();
                     ExprPtr ae = parseAssignmentExpression();
                     GenericAssociation ga; ga.isDefault = false; ga.type = tn; ga.expr = ae;
+                    ga.typeName = assocTypeName;   // #263
+                    ga.typeSpan = assocStart;      // #295
                     assocs.push_back(std::move(ga));
                 }
             }
@@ -2454,7 +3222,7 @@ ExprPtr Parser::parsePrimary() {
         if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") {
             lex.next();
         } else {
-            if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' to close _Generic"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+            { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' to close _Generic"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217
         }
 
         auto ge = make_ast<GenericSelectionExpr>();
@@ -2466,57 +3234,25 @@ ExprPtr Parser::parsePrimary() {
     }
     // parenthesized expressions and compound-literals
     if (t->kind() == TokenKind::Punctuator && t->lexeme() == "(") {
+        const SourceSpan lparen = t->span;   // #219
         // consume '('
         lex.next();
         // heuristics: if it looks like a type-name, parse a possible compound-literal
-        bool isTypeNameStart = false;
-        if (lex.peek()) {
-            auto u = lex.peek();
-            if (u->kind() == TokenKind::Keyword) {
-                static const std::unordered_set<std::string> types = {"void","char","short","int","long","float","double","signed","unsigned","_Bool","_Complex","_Imaginary","struct","union","enum"};
-                if (types.count(u->lexeme())) isTypeNameStart = true;
-            } else if (u->kind() == TokenKind::Identifier) {
-                if (typedef_names.count(u->lexeme())) isTypeNameStart = true;
-            }
-        }
-        if (isTypeNameStart) {
-            // parse type-name heuristically
-            auto specs = parseDeclarationSpecifiers();
-            // expect ')'
-            if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
-            } else lex.next();
-
-            // if a '{' follows, this is a compound-literal
-                if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
-                auto clit = make_ast<CompoundLiteral>();
-                auto tn = make_ast<TypeNode>();
-                if (!specs.typeSpecifiers.empty()) {
-                    auto &ts = specs.typeSpecifiers.front();
-                    if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::Simple) { tn->kind = TypeNode::Kind::Builtin; tn->simple = ts.simple; }
-                    else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::StructOrUnion && ts.su) { tn->kind = (ts.su->kind == StructOrUnionSpecifier::Kind::Struct) ? TypeNode::Kind::Struct : TypeNode::Kind::Union; tn->su = ts.su; }
-                    else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::Other) { tn->kind = TypeNode::Kind::Builtin; tn->text = ts.text; }
-                    else { tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
-                } else { tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
-                clit->type = tn;
-                clit->init = parseInitializer();
-                clit->kind = Expr::Kind::CompoundLiteral;
-                clit->span = clit->init ? clit->init->span : SourceSpan{};
-                return applyPostfixSuffix(clit);
-            }
+        if (startsParenTypeName()) {
+            // #261: the type name, its `)` and the compound literal are parsed as
+            // the cast path does (abstract declarators, qualifier-first type
+            // names); only the missing-`)` text is this path's own.
+            ParenTypeName ptn;
+            if (ExprPtr clit = parseParenTypeName(lparen, "expected ')' after type name", ptn)) return clit;
             // otherwise treat as parenthesized expression: parse assignment-expression
-            ExprPtr inner = parseAssignmentExpression();
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
-            return inner;
+            return closeParenthesized(parseAssignmentExpression(), lparen);
         }
 
         // not a type-name: parse a parenthesized expression. A primary
         // `( expression )` admits a full (comma) expression, so use
         // parseExpression — otherwise `(1, 2)` would silently drop the comma
         // operand and the trailing tokens.
-        ExprPtr inner = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
-        return inner;
+        return closeParenthesized(parseExpression(), lparen);
     }
 
     // No valid primary here. Return nullptr so callers (parseExpression,
@@ -2569,10 +3305,11 @@ ExprPtr Parser::parseAssignmentExpression() {
         // multi-char operators: check two-char forms first
         if (op == "=" || op == "*=" || op == "/=" || op == "%=" || op == "+=" || op == "-=" || op == "<<=" || op == ">>=" || op == "&=" || op == "^=" || op == "|=") {
             // consume operator
-            lex.next();
+            const SourceSpan opSpan = lex.next()->span;   // #259
             // parse right-hand side as assignment-expression (right-associative)
             ExprPtr rhs = parseAssignmentExpression();
             auto be = make_ast<BinaryExpr>();
+            be->opSpan = opSpan;
             be->op = op;
             be->lhs = lhs;
             be->rhs = rhs;
@@ -2592,9 +3329,10 @@ ExprPtr Parser::parseExpression() {
     if (!lhs) return nullptr;
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ",") {
         // consume comma
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseAssignmentExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = ",";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -2624,7 +3362,8 @@ ExprPtr Parser::parseUnaryExpression() {
             ue->op = op;
             ue->rhs = parseUnaryExpression();
             ue->kind = Expr::Kind::Unary;
-            ue->span = ue->rhs ? ue->rhs->span : t->span;
+            // #212: from the operator to the end of the operand (6.5.3).
+            ue->span = ue->rhs ? SourceSpan{t->span.begin, ue->rhs->span.end} : t->span;
             return ue;
         }
         // unary-operator cast-expression: & * + - ~ !
@@ -2634,7 +3373,8 @@ ExprPtr Parser::parseUnaryExpression() {
             ue->op = op;
             ue->rhs = parseCastExpression();
             ue->kind = Expr::Kind::Unary;
-            ue->span = ue->rhs ? ue->rhs->span : t->span;
+            // #212: from the operator to the end of the operand (6.5.3).
+            ue->span = ue->rhs ? SourceSpan{t->span.begin, ue->rhs->span.end} : t->span;
             return ue;
         }
     }
@@ -2647,7 +3387,7 @@ ExprPtr Parser::parseUnaryExpression() {
             // sizeof unary-expression or sizeof(type-name)
             if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
                 // consume '('
-                lex.next();
+                const SourceSpan sizeofLparen = lex.next()->span;
                 // heuristic: next token starts a type-name?
                 bool isType = false;
                 if (lex.peek()) {
@@ -2663,27 +3403,80 @@ ExprPtr Parser::parseUnaryExpression() {
                     }
                 }
                 if (isType) {
+                    const std::optional<SourceSpan> sizeofTypeStart =
+                        lex.peek() ? std::optional<SourceSpan>(lex.peek()->span) : std::nullopt;   // #332
                     auto specs = parseDeclarationSpecifiers();
-                    int ptrDepth = parseAbstractPointerDepth();
+                    auto sizeofTypeName = std::make_shared<TypeNameDecl>();   // #254
+                    sizeofTypeName->span = sizeofTypeStart;   // #332
+                    int ptrDepth = parseAbstractPointerDepth(&sizeofTypeName->leadingPointers);
                     // Parenthesized abstract declarator, e.g. the `(*)(void)` of
                     // `sizeof(int (*)(void))` (a function pointer) — its size is a
                     // pointer's, so fold a pointer-bearing inner declarator into
-                    // the pointer depth (mirrors the cast path).
+                    // the pointer depth (mirrors the cast path). #282: that fold
+                    // is the type only when `full` below is null (a function
+                    // layer, #263).
+                    DeclaratorPtr absDecl;
                     if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
-                        auto absDecl = parseDeclarator();
+                        absDecl = parseDeclarator();
                         if (declaratorContainsPointer(absDecl) && ptrDepth == 0) ptrDepth = 1;
                     }
                     std::vector<ExprPtr> arrayDims;
                     parseAbstractArrayDims(arrayDims);
+                    sizeofTypeName->arrayDims = arrayDims;   // #324
+                    // #282: the full type through the parenthesized declarator, as
+                    // parseParenTypeName gives it (#269), so that
+                    // `sizeof(int (*[2])[3])` is an array of pointers, not `int *`.
+                    // An array type is kept too, unlike a cast's.
+                    sizeofTypeName->absDecl = absDecl;
+                    TypeNodePtr full = absDecl ? applyAbstractDeclarator(buildTypeNameNode(specs, 0), *sizeofTypeName, arrayDims) : nullptr;
+                    // #234: `sizeof (T){ ... }` is sizeof of a compound literal,
+                    // a postfix-expression (6.5.2.5p1, 6.5.3). Look past the `)`:
+                    // if `{` follows, the literal is parsed as in
+                    // parseParenTypeName (its own VLA and variably-modified
+                    // checks, its postfix suffixes) and is the operand, as in
+                    // `sizeof ((T){ ... })`. Otherwise the `)` is given back and
+                    // the type name is handled as before.
+                    if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") {
+                        const Token rparen = *lex.next();
+                        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
+                            sizeofTypeName->specs = specs;
+                            sizeofTypeName->absDecl = absDecl;
+                            ParenTypeName ptn;
+                            ptn.specs = specs;
+                            ptn.pointerDepth = ptrDepth;
+                            ptn.typeName = sizeofTypeName;
+                            ptn.absDecl = absDecl;
+                            ptn.arrayDims = arrayDims;
+                            ptn.type = full;
+                            // #289: a function layer, as in parseParenTypeName.
+                            if (!ptn.type && absDecl) ptn.type = sizeofAbstractDeclaratorType(buildTypeNameNode(specs, 0), *sizeofTypeName, arrayDims);
+                            auto se = make_ast<SizeofExpr>();
+                            se->type = std::nullopt;
+                            se->expr = parseCompoundLiteralAfterTypeName(sizeofLparen, ptn);
+                            se->kind = Expr::Kind::Sizeof;
+                            se->span = t->span;
+                            return se;
+                        }
+                        lex.pushBack(rparen);
+                    }
+                    // #293: a block-scope `sizeof(T[n])` is evaluated at run time;
+                    // #295: any block-scope VM type name is accepted.
+                    diagnoseBlockScopeVMTypeName(arrayDims, absDecl);
                     if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                        if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in sizeof"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+                        { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in sizeof"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217: also at end of input
                     } else lex.next();
                     auto se = make_ast<SizeofExpr>();
+                    sizeofTypeName->specs = specs;
+                    sizeofTypeName->absDecl = absDecl;
+                    se->typeName = sizeofTypeName;
                     if (ptrDepth > 0 || !arrayDims.empty()) {
                         // Abstract pointer/array declarator (`sizeof(T *)`,
                         // `sizeof(T[N])`): resolve the full type here rather than
                         // through the typeSpecs path (which has no declarator).
-                        se->type = buildTypeNameNode(specs, ptrDepth, arrayDims);
+                        // #285: with a function layer applyAbstractDeclarator
+                        // gives null; sizeofAbstractDeclaratorType keeps it.
+                        if (!full && absDecl) full = sizeofAbstractDeclaratorType(buildTypeNameNode(specs, 0), *sizeofTypeName, arrayDims);
+                        se->type = full ? full : buildTypeNameNode(specs, ptrDepth, arrayDims);
                     } else {
                         se->typeSpecs = specs; // codegen resolves via canonicalTypeRepr
                     }
@@ -2692,9 +3485,16 @@ ExprPtr Parser::parseUnaryExpression() {
                     se->span = t->span;
                     return se;
                 } else {
-                    // sizeof ( expression )
-                    ExprPtr inner = parseAssignmentExpression();
-                    if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+                    // Not a type-name, so this `(` opens a parenthesized
+                    // expression and the operand is the unary-expression it
+                    // begins. `( expression )` admits the comma operator, and
+                    // as a primary-expression it takes trailing postfix
+                    // operators: `sizeof (*p)[0]` is sizeof of an element, not
+                    // of `*p` (6.5.3p1, 6.5.2). Mirror the cast path: the paren
+                    // is already consumed here, so apply the suffixes ourselves
+                    // or the `[0]` is left behind as a stray token.
+                    ExprPtr inner = closeParenthesized(parseExpression(), sizeofLparen);
+                    inner = applyPostfixSuffix(inner);
                     auto se = make_ast<SizeofExpr>();
                     se->type = std::nullopt;
                     se->expr = inner;
@@ -2714,15 +3514,26 @@ ExprPtr Parser::parseUnaryExpression() {
 
         if (kw == "_Alignof") {
             lex.next();
+            // #258: C17 allows only `_Alignof ( type-name )` (6.5.3p1). An
+            // expression operand, with or without parentheses, is reported at
+            // the `_Alignof` keyword, as host cc does with -pedantic-errors.
+            // The operand is still parsed so recovery continues after it.
+            auto reportAlignofExpression = [&]() {
+                wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = "'_Alignof' applied to an expression is not allowed in ISO C17; use a parenthesized type name";
+                d.span = t->span; diagnostics.push_back(std::move(d));
+            };
             if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(")) {
-                wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected '(' after _Alignof"; if (lex.peek()) d.span = lex.peek()->span; diagnostics.push_back(std::move(d));
-                return nullptr;
+                reportAlignofExpression();
+                auto ae = make_ast<AlignOfExpr>();
+                ae->expr = parseUnaryExpression();
+                ae->kind = Expr::Kind::AlignOf;
+                ae->span = t->span;
+                return ae;
             }
             lex.next();
-            // `_Alignof ( type-name )` is the standard form (6.5.3.4), but
-            // `_Alignof(expression)` (a GNU/clang extension) is also accepted:
-            // the alignment is that of the operand's type, honoring any _Alignas
-            // on a named object. Use the sizeof type-vs-expression heuristic.
+            // `_Alignof ( type-name )` is the only standard form (6.5.3.4). Use
+            // the sizeof type-vs-expression heuristic to tell the two apart.
             {
                 bool isType = false;
                 if (lex.peek()) {
@@ -2735,9 +3546,10 @@ ExprPtr Parser::parseUnaryExpression() {
                     }
                 }
                 if (!isType) {
+                    reportAlignofExpression();
                     ExprPtr inner = parseAssignmentExpression();
                     if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
-                    else if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Alignof expression"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+                    else { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after _Alignof expression"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217
                     auto ae = make_ast<AlignOfExpr>();
                     ae->expr = inner;
                     ae->kind = Expr::Kind::AlignOf;
@@ -2745,17 +3557,45 @@ ExprPtr Parser::parseUnaryExpression() {
                     return ae;
                 }
             }
+            const std::optional<SourceSpan> aoTypeStart =
+                lex.peek() ? std::optional<SourceSpan>(lex.peek()->span) : std::nullopt;   // #332
             auto specs = parseDeclarationSpecifiers();
-            int aoPtrDepth = parseAbstractPointerDepth();
+            auto aoTypeName = std::make_shared<TypeNameDecl>();   // #263
+            aoTypeName->span = aoTypeStart;   // #332
+            int aoPtrDepth = parseAbstractPointerDepth(&aoTypeName->leadingPointers);
+            // #263: a parenthesized abstract declarator, `int (*)(int)`, as in
+            // sizeof: the full type when applyAbstractDeclarator gives one,
+            // else (a function layer) the fold into one pointer, whose
+            // alignment is the same.
+            DeclaratorPtr aoAbsDecl;
+            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
+                // #324 (G1): 6.7.7p2, a `(` followed by `)` or a type name
+                // opens a parameter list: `int(void)` is a function type,
+                // which Semantic reports (6.5.3.4p1).
+                const Token lp = *lex.next();
+                const bool paramList = (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator
+                                        && (lex.peek()->lexeme() == ")" || lex.peek()->lexeme() == "..."))
+                    || startsParenTypeName();
+                lex.pushBack(lp);
+                aoAbsDecl = parseDeclarator(paramList);
+                if (declaratorContainsPointer(aoAbsDecl) && aoPtrDepth == 0) aoPtrDepth = 1;
+            }
             std::vector<ExprPtr> aoArrayDims;
             parseAbstractArrayDims(aoArrayDims);
+            // #293: at block scope `_Alignof(T[n])` is the element's alignment
+            // (6.5.3.4p3); the operand is not evaluated (#295: any VM type).
+            diagnoseBlockScopeVMTypeName(aoArrayDims, aoAbsDecl);
+            aoTypeName->specs = specs;
+            aoTypeName->absDecl = aoAbsDecl;
+            TypeNodePtr aoFull = aoAbsDecl ? applyAbstractDeclarator(buildTypeNameNode(specs, 0), *aoTypeName, aoArrayDims) : nullptr;
             if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                if (lex.peek()) { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in _Alignof"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d)); }
+                { wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in _Alignof"; d.span = spanHere(); diagnostics.push_back(std::move(d)); }   // #217: also at end of input
             } else lex.next();
             auto ae = make_ast<AlignOfExpr>();
+            ae->typeName = aoTypeName;   // #263
             if (aoPtrDepth > 0 || !aoArrayDims.empty()) {
                 // Abstract pointer/array declarator.
-                ae->type = buildTypeNameNode(specs, aoPtrDepth, aoArrayDims);
+                ae->type = aoFull ? aoFull : buildTypeNameNode(specs, aoPtrDepth, aoArrayDims);
             } else {
                 ae->typeSpecs = specs; // codegen resolves via canonicalTypeRepr
                 ae->type = make_ast<TypeNode>();
@@ -2825,11 +3665,12 @@ ExprPtr Parser::applyPostfixSuffix(ExprPtr lhs) {
         std::string p = lex.peek()->lexeme();
 
         if (p == "[") {
-            lex.next();
+            const SourceSpan bracketSpan = lex.next()->span;   // #239
             ExprPtr idx = parseAssignmentExpression();
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "]") lex.next();
+            expectClose("]");   // #217
             auto ie = make_ast<IndexExpr>();
             ie->base = lhs; ie->index = idx; ie->kind = Expr::Kind::Index; ie->span = lhs->span;
+            ie->bracketSpan = bracketSpan;
             if (idx) ie->span.end = idx->span.end;
             lhs = ie; continue;
         }
@@ -2866,13 +3707,12 @@ ExprPtr Parser::applyPostfixSuffix(ExprPtr lhs) {
                     while (lex.peek() && lex.peek()->kind() == TokenKind::Keyword) {
                         std::string qk = lex.peek()->lexeme();
                         if (qk == "const" || qk == "volatile" || qk == "restrict" || qk == "_Atomic") {
+                            if (qk == "_Atomic") diagnoseUnsupportedTypeKeyword(*lex.peek());   // #175
                             lex.next();
                         } else break;
                     }
                 }
-                if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") {
-                    lex.next();
-                }
+                expectClose(")");   // #217
                 // Build a TypeNode from the parsed specifiers.
                 auto tn = make_ast<TypeNode>();
                 if (!vaSpecs.typeSpecifiers.empty()
@@ -2908,7 +3748,7 @@ ExprPtr Parser::applyPostfixSuffix(ExprPtr lhs) {
                     break;
                 }
             }
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+            expectClose(")");   // #217
             auto ce = make_ast<CallExpr>();
             ce->callee = lhs; ce->args = std::move(args); ce->kind = Expr::Kind::Call; ce->span = lhs->span;
             lhs = ce; continue;
@@ -2916,15 +3756,18 @@ ExprPtr Parser::applyPostfixSuffix(ExprPtr lhs) {
         if (p == "." || p == "->") {
             bool isArrow = (p == "->"); lex.next();
             std::string member;
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) { member = lex.peek()->lexeme(); lex.next(); }
+            SourceSpan memberSpan{};
+            if (lex.peek() && lex.peek()->kind() == TokenKind::Identifier) { member = lex.peek()->lexeme(); memberSpan = lex.next()->span; }
             auto me = make_ast<MemberExpr>();
             me->base = lhs; me->member = member; me->isArrow = isArrow; me->kind = Expr::Kind::Member; me->span = lhs->span;
+            me->memberSpan = memberSpan;   // #270
             lhs = me; continue;
         }
         if (p == "++" || p == "--") {
-            lex.next();
+            const SourceSpan opSpan = lex.next()->span;   // #239
             auto pe = make_ast<PostfixUnaryExpr>();
             pe->op = (p == "++") ? PostfixUnaryExpr::Op::Inc : PostfixUnaryExpr::Op::Dec;
+            pe->opSpan = opSpan;
             pe->base = lhs; pe->kind = Expr::Kind::PostfixUnary; pe->span = lhs->span;
             lhs = pe; continue;
         }
@@ -2997,6 +3840,7 @@ ExprPtr Parser::parseLogicalAndExpression() {
         auto opTok = *lex.next();
         ExprPtr rhs = parseInclusiveOrExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opTok.span;   // #259
         be->op = "&&";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3017,6 +3861,7 @@ ExprPtr Parser::parseLogicalOrExpression() {
         auto opTok = *lex.next();
         ExprPtr rhs = parseLogicalAndExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opTok.span;   // #259
         be->op = "||";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3033,9 +3878,10 @@ ExprPtr Parser::parseExclusiveOrExpression() {
     ExprPtr lhs = parseAndExpression();
     if (!lhs) return nullptr;
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "^") {
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseAndExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = "^";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3052,9 +3898,10 @@ ExprPtr Parser::parseInclusiveOrExpression() {
     ExprPtr lhs = parseExclusiveOrExpression();
     if (!lhs) return nullptr;
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "|") {
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseExclusiveOrExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = "|";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3074,9 +3921,10 @@ ExprPtr Parser::parseShiftExpression() {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
         std::string op = lex.peek()->lexeme();
         if (op != "<<" && op != ">>") break;
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseAdditiveExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = op;
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3095,13 +3943,14 @@ ExprPtr Parser::parseMultiplicativeExpression() {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
         std::string op = lex.peek()->lexeme();
         if (op != "*" && op != "/" && op != "%") break;
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         // multiplicative-expression: ... ('*'|'/'|'%') cast-expression.
         // The RHS is a cast-expression, not merely a unary-expression, so a
         // cast such as `x / (int)y` binds the cast to the divisor instead of
         // mis-parsing the trailing tokens.
         ExprPtr rhs = parseCastExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = op;
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3123,96 +3972,163 @@ static bool declaratorContainsPointer(const DeclaratorPtr &d) {
     return false;
 }
 
+// #261: does the token after a `(` start a type name? The check the cast path
+// used, shared with parsePrimary's `(` (the operand of prefix ++/--).
+bool Parser::startsParenTypeName() {
+    bool isTypeNameStart = false;
+    if (lex.peek()) {
+        auto t = lex.peek();
+        if (t->kind() == TokenKind::Keyword) {
+            static const std::unordered_set<std::string> types = {
+                "void","char","short","int","long","float","double","signed","unsigned",
+                "_Bool","_Complex","_Imaginary","struct","union","enum",
+                // Type qualifiers can lead a type-name in a cast:
+                //   (const unsigned char *)p
+                "const","volatile","restrict","_Atomic"
+            };
+            if (types.count(t->lexeme())) isTypeNameStart = true;
+        } else if (t->kind() == TokenKind::Identifier) {
+            if (typedef_names.count(t->lexeme())) isTypeNameStart = true;
+        }
+    }
+    return isTypeNameStart;
+}
+
+// #261: parse a type name after its `(` (already consumed, at `lparen`) and the
+// closing `)`, reporting `missingParen` when it is absent, into `out`. If a `{`
+// follows, parse the compound literal with its postfix suffixes and return it;
+// otherwise return null and leave the next token in place. Moved from the cast
+// path unchanged, except that the diagnostic text is the caller's.
+ExprPtr Parser::parseParenTypeName(const SourceSpan &lparen, const char *missingParen, ParenTypeName &out) {
+    const std::optional<SourceSpan> typeStart =
+        lex.peek() ? std::optional<SourceSpan>(lex.peek()->span) : std::nullopt;   // #332
+    out.specs = parseDeclarationSpecifiers();
+    const auto &specs = out.specs;
+    // Minimal abstract-declarator support: count leading `*`s so we
+    // can recognise pointer casts like `(unsigned char *)p`. We don't
+    // attempt array/function abstract declarators yet — they aren't
+    // needed by libc's cast usage and only show up in odd corners.
+    int &castPointerDepth = out.pointerDepth;
+    out.typeName = std::make_shared<TypeNameDecl>();   // #254
+    out.typeName->span = typeStart;   // #332
+    auto &castTypeName = out.typeName;
+    while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator
+           && lex.peek()->lexeme() == "*") {
+        const SourceSpan star = lex.next()->span;
+        castPointerDepth++;
+        TypeQualifier q = TypeQualifier::None;
+        // Skip any qualifier tokens (const/volatile/restrict) after `*`.
+        while (lex.peek() && lex.peek()->kind() == TokenKind::Keyword) {
+            const auto &kw = lex.peek()->lexeme();
+            if (kw == "const") q |= TypeQualifier::Const;
+            else if (kw == "volatile") q |= TypeQualifier::Volatile;
+            else if (kw == "restrict") q |= TypeQualifier::Restrict;
+            else break;
+            lex.next();
+        }
+        castTypeName->leadingPointers.emplace_back(q, star);
+    }
+    // A parenthesized abstract declarator such as `(*)(int)` (a pointer
+    // to function) or `(*)[3]` (a pointer to array): parse it with the
+    // declarator parser and, since the cast target is then a pointer
+    // (i64), fold it into the pointer depth.
+    DeclaratorPtr &castAbsDecl = out.absDecl;
+    if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
+        castAbsDecl = parseDeclarator();
+        if (declaratorContainsPointer(castAbsDecl) && castPointerDepth == 0) castPointerDepth = 1;
+    }
+    castTypeName->specs = specs;
+    castTypeName->absDecl = castAbsDecl;
+    // Abstract array declarator suffix, e.g. the `[]` / `[3]` of a
+    // compound literal `(int[]){…}` or `(int[3]){…}`. Without consuming
+    // it here the `[` trips the ')' check below.
+    std::vector<ExprPtr> &castArrayDims = out.arrayDims;
+    parseAbstractArrayDims(castArrayDims);
+    castTypeName->arrayDims = castArrayDims;   // #324
+    // #269: the full type through the parenthesized declarator, so that
+    // `(int (*)[2])` is a pointer to an array, not the `int *` that the
+    // pointer depth above gives.
+    if (castAbsDecl) out.type = applyAbstractDeclarator(buildTypeNameNode(specs, 0), *castTypeName, castArrayDims);
+    // #289: with a function layer applyAbstractDeclarator gives null; keep it
+    // through sizeofAbstractDeclaratorType, so that a compound literal
+    // `(int (*[2])(int)){…}` is an array of function pointers, not `int *`.
+    // Only the compound literal uses out.type (the cast path builds its own).
+    if (castAbsDecl && !out.type) out.type = sizeofAbstractDeclaratorType(buildTypeNameNode(specs, 0), *castTypeName, castArrayDims);
+    if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
+        {   // #217: also at end of input
+            wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = missingParen; d.span = spanHere(); diagnostics.push_back(std::move(d));
+        }
+    } else {
+        lex.next();
+    }
+    return parseCompoundLiteralAfterTypeName(lparen, out);
+}
+
+// #234: the compound literal after a parenthesized type name `ptn` whose `)`
+// has been consumed, with its postfix suffixes, or null (nothing consumed) if
+// no `{` follows. Moved from parseParenTypeName unchanged, so that the sizeof
+// type-name path, which parses its own type name, shares it.
+ExprPtr Parser::parseCompoundLiteralAfterTypeName(const SourceSpan &lparen, const ParenTypeName &ptn) {
+    const auto &specs = ptn.specs;
+    const int castPointerDepth = ptn.pointerDepth;
+    const auto &castTypeName = ptn.typeName;
+    const DeclaratorPtr &castAbsDecl = ptn.absDecl;
+    const std::vector<ExprPtr> &castArrayDims = ptn.arrayDims;
+    // If a '{' follows the type-name, this is a compound-literal: (type-name) { initializer-list }
+    if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
+        auto clit = make_ast<CompoundLiteral>();
+        clit->lparenSpan = lparen;   // #259
+        // Constraint (6.5.2.5p1): the type-name of a compound literal
+        // shall not be a variable length array — i.e. any specified
+        // array dimension must be an integer constant expression. An
+        // unsized `[]` (null dim) is allowed (completed by the list).
+        // Build the full type-name, carrying any pointer/array adornment
+        // (`(int[]){…}` must be an array type, not a bare `int`).
+        auto tn = ptn.type ? ptn.type : buildTypeNameNode(specs, castPointerDepth, castArrayDims);
+        if (!tn) { tn = make_ast<TypeNode>(); tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
+        // #295: the literal's own type decides, so that a pointer to a VLA,
+        // `(int (*)[n]){…}`, is accepted at block scope (it is variably
+        // modified, not a VLA type); its bounds are inside the pointer.
+        if (ConstExprEvaluator::isVlaType(tn)) {
+            for (auto t = tn; t && t->kind == TypeNode::Kind::Array; t = t->element) {
+                if (!ConstExprEvaluator::hasVariableBound(t)) continue;
+                wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
+                d.message = "variable length array type is not permitted in a compound literal";
+                d.span = (*t->sizeExpr)->span;
+                diagnostics.push_back(std::move(d));
+                break;
+            }
+        } else {
+            diagnoseBlockScopeVMTypeName({}, castAbsDecl);
+        }
+        clit->type = tn;
+        clit->typeName = castTypeName;   // #254
+        // parse initializer-list using existing helper
+        clit->init = parseInitializer();
+        clit->kind = Expr::Kind::CompoundLiteral;
+        // #240: from the `(` of the type name, as host cc ranges it.
+        clit->span = clit->init ? SourceSpan{lparen.begin, clit->init->span.end} : SourceSpan{};
+        // A compound literal is a postfix-expression: it may be followed
+        // by `[i]`, `.m`, `->m`, `++`/`--`, etc. — e.g. `(int[]){…}[1]`.
+        return applyPostfixSuffix(clit);
+    }
+    return nullptr;
+}
+
 ExprPtr Parser::parseCastExpression() {
     if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
-        // consume '('
-        lex.next();
-        // heuristic: if next token starts a type-name, parse declaration specifiers
-        bool isTypeNameStart = false;
-        if (lex.peek()) {
-            auto t = lex.peek();
-            if (t->kind() == TokenKind::Keyword) {
-                static const std::unordered_set<std::string> types = {
-                    "void","char","short","int","long","float","double","signed","unsigned",
-                    "_Bool","_Complex","_Imaginary","struct","union","enum",
-                    // Type qualifiers can lead a type-name in a cast:
-                    //   (const unsigned char *)p
-                    "const","volatile","restrict","_Atomic"
-                };
-                if (types.count(t->lexeme())) isTypeNameStart = true;
-            } else if (t->kind() == TokenKind::Identifier) {
-                if (typedef_names.count(t->lexeme())) isTypeNameStart = true;
-            }
-        }
+        // consume '('; #212: a cast's span starts here
+        const SourceSpan lparenSpan = lex.next()->span;
+        if (startsParenTypeName()) {
+            // #261: the type name, its `)` and a compound literal are parsed by
+            // parseParenTypeName, which parsePrimary's `(` shares.
+            ParenTypeName ptn;
+            if (ExprPtr clit = parseParenTypeName(lparenSpan, "expected ')' after type name in cast", ptn)) return clit;
+            const auto &specs = ptn.specs;
+            const int castPointerDepth = ptn.pointerDepth;
+            const auto &castTypeName = ptn.typeName;
 
-        if (isTypeNameStart) {
-            // parse type-name (using declaration specifiers as heuristic)
-            auto specs = parseDeclarationSpecifiers();
-            // Minimal abstract-declarator support: count leading `*`s so we
-            // can recognise pointer casts like `(unsigned char *)p`. We don't
-            // attempt array/function abstract declarators yet — they aren't
-            // needed by libc's cast usage and only show up in odd corners.
-            int castPointerDepth = 0;
-            while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator
-                   && lex.peek()->lexeme() == "*") {
-                lex.next();
-                castPointerDepth++;
-                // Skip any qualifier tokens (const/volatile/restrict) after `*`.
-                while (lex.peek() && lex.peek()->kind() == TokenKind::Keyword) {
-                    const auto &kw = lex.peek()->lexeme();
-                    if (kw == "const" || kw == "volatile" || kw == "restrict") lex.next();
-                    else break;
-                }
-            }
-            // A parenthesized abstract declarator such as `(*)(int)` (a pointer
-            // to function) or `(*)[3]` (a pointer to array): parse it with the
-            // declarator parser and, since the cast target is then a pointer
-            // (i64), fold it into the pointer depth.
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "(") {
-                auto absDecl = parseDeclarator();
-                if (declaratorContainsPointer(absDecl) && castPointerDepth == 0) castPointerDepth = 1;
-            }
-            // Abstract array declarator suffix, e.g. the `[]` / `[3]` of a
-            // compound literal `(int[]){…}` or `(int[3]){…}`. Without consuming
-            // it here the `[` trips the ')' check below.
-            std::vector<ExprPtr> castArrayDims;
-            parseAbstractArrayDims(castArrayDims);
-            if (!(lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")")) {
-                if (lex.peek()) {
-                    wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error; d.message = "expected ')' after type name in cast"; d.span = lex.peek()->span; diagnostics.push_back(std::move(d));
-                }
-            } else {
-                lex.next();
-            }
-            // If a '{' follows the type-name, this is a compound-literal: (type-name) { initializer-list }
-            if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
-                auto clit = make_ast<CompoundLiteral>();
-                // Constraint (6.5.2.5p1): the type-name of a compound literal
-                // shall not be a variable length array — i.e. any specified
-                // array dimension must be an integer constant expression. An
-                // unsized `[]` (null dim) is allowed (completed by the list).
-                for (const auto &dim : castArrayDims) {
-                    if (dim && !ConstExprEvaluator::evalIntegerConstantExpr(dim).has_value()) {
-                        wvmcc::Diagnostic d; d.severity = wvmcc::Diagnostic::Severity::Error;
-                        d.message = "variable length array type is not permitted in a compound literal";
-                        d.span = dim->span;
-                        diagnostics.push_back(std::move(d));
-                    }
-                }
-                // Build the full type-name, carrying any pointer/array adornment
-                // (`(int[]){…}` must be an array type, not a bare `int`).
-                auto tn = buildTypeNameNode(specs, castPointerDepth, castArrayDims);
-                if (!tn) { tn = make_ast<TypeNode>(); tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
-                clit->type = tn;
-                // parse initializer-list using existing helper
-                clit->init = parseInitializer();
-                clit->kind = Expr::Kind::CompoundLiteral;
-                clit->span = clit->init ? clit->init->span : SourceSpan{};
-                // A compound literal is a postfix-expression: it may be followed
-                // by `[i]`, `.m`, `->m`, `++`/`--`, etc. — e.g. `(int[]){…}[1]`.
-                return applyPostfixSuffix(clit);
-            }
-
+            diagnoseBlockScopeVMTypeName(ptn.arrayDims, ptn.absDecl);   // #295
             ExprPtr rhs = parseCastExpression();
             auto ce = make_ast<CastExpr>();
             ce->expr = rhs;
@@ -3226,25 +4142,50 @@ ExprPtr Parser::parseCastExpression() {
                 else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::StructOrUnion && ts.su) { tn->kind = (ts.su->kind == StructOrUnionSpecifier::Kind::Struct) ? TypeNode::Kind::Struct : TypeNode::Kind::Union; tn->su = ts.su; }
                 else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::Enum) { tn->kind = TypeNode::Kind::Enum; }
                 else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::Other) { tn->kind = TypeNode::Kind::Builtin; tn->text = ts.text; }
+                // #253: keep a typedef-name; Semantic resolves it (resolveTypeNameTypedefs).
+                else if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::TypedefName) { tn->kind = TypeNode::Kind::Builtin; tn->text = ts.text; }
                 else { tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
+                // #320 A20: the base type's qualifiers, as buildTypeNameNode
+                // records them, so `(const int *)c` points to const int.
+                tn->qual = specs.typeQualFlags | ts.typedefQual;
+                if (ts.kind == DeclarationSpecifiers::TypeSpecifier::Kind::Simple)
+                    tn->memspace = ts.typedefMemspace;   // #336
             } else { tn->kind = TypeNode::Kind::Builtin; tn->text = "type"; }
+            // #269: a parenthesized abstract declarator names the full type,
+            // `(int (*)[2])v` a pointer to an array, when it is a pointer (a
+            // cast to an array type, 6.5.4p2, keeps the old type); on the
+            // cast's own base, so the specifier mapping above is unchanged.
+            TypeNodePtr full = ptn.absDecl ? applyAbstractDeclarator(tn, *castTypeName, ptn.arrayDims) : nullptr;
+            // #320 A22: a cast to an array type keeps that type, so Semantic
+            // can report it (6.5.4p2).
+            if (full && (full->kind == TypeNode::Kind::Pointer || full->kind == TypeNode::Kind::Array)) tn = full;
             // Wrap in Pointer layers for each `*` in the abstract declarator.
+            else {
             for (int i = 0; i < castPointerDepth; ++i) {
                 auto wrap = make_ast<TypeNode>();
                 wrap->kind = TypeNode::Kind::Pointer;
                 wrap->pointee = tn;
                 tn = wrap;
             }
+            for (auto it = ptn.arrayDims.rbegin(); it != ptn.arrayDims.rend(); ++it) {   // #320 A22
+                auto a = make_ast<TypeNode>();
+                a->kind = TypeNode::Kind::Array;
+                a->element = tn;
+                if (*it) a->sizeExpr = *it;
+                tn = a;
+            }
+            }
             ce->type = tn;
-            ce->span = ce->expr ? ce->expr->span : SourceSpan{};
+            ce->typeName = castTypeName;   // #254
+            // #212: from the `(` to the end of the operand (6.5.4).
+            ce->span = ce->expr ? SourceSpan{lparenSpan.begin, ce->expr->span.end} : SourceSpan{};
             return ce;
         }
 
         // not a type-name: treat as a parenthesized expression. `( expression )`
         // admits a full (comma) expression, so use parseExpression — otherwise
         // `(1, 2)` silently drops the comma operand and leaves trailing tokens.
-        ExprPtr inner = parseExpression();
-        if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == ")") lex.next();
+        ExprPtr inner = closeParenthesized(parseExpression(), lparenSpan);
         // A parenthesized expression is a primary-expression, so trailing
         // postfix operators apply to it: `(p)->m`, `(p)[i]`, `(e).m`, `(f)(x)`,
         // `(x)++`. Because this paren is consumed here (in the cast parser, which
@@ -3263,9 +4204,10 @@ ExprPtr Parser::parseAdditiveExpression() {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
         std::string op = lex.peek()->lexeme();
         if (op != "+" && op != "-") break;
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseMultiplicativeExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = op;
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3284,9 +4226,10 @@ ExprPtr Parser::parseRelationalExpression() {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
         std::string op = lex.peek()->lexeme();
         if (op != "<" && op != ">" && op != "<=" && op != ">=") break;
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseShiftExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = op;
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3305,9 +4248,10 @@ ExprPtr Parser::parseEqualityExpression() {
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator) {
         std::string op = lex.peek()->lexeme();
         if (op != "==" && op != "!=") break;
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseRelationalExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = op;
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3324,9 +4268,10 @@ ExprPtr Parser::parseAndExpression() {
     ExprPtr lhs = parseEqualityExpression();
     if (!lhs) return nullptr;
     while (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "&") {
-        lex.next();
+        const SourceSpan opSpan = lex.next()->span;   // #259
         ExprPtr rhs = parseEqualityExpression();
         auto be = make_ast<BinaryExpr>();
+        be->opSpan = opSpan;
         be->op = "&";
         be->lhs = lhs;
         be->rhs = rhs;
@@ -3343,9 +4288,12 @@ InitializerPtr Parser::parseInitializer() {
     auto init = make_ast<Initializer>();
     if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "{") {
         init->kind = Initializer::Kind::List;
+        // #213: a braced list is located at its `{`.
+        init->span = lex.peek()->span;
         // consume '{'
         lex.next();
         while (true) {
+            if (!lex.peek()) { diagnoseMissingCloseBrace(); break; }   // #203
             // handle optional trailing comma before '}'
             if (lex.peek() && lex.peek()->kind() == TokenKind::Punctuator && lex.peek()->lexeme() == "}") {
                 lex.next();
@@ -3393,7 +4341,7 @@ InitializerPtr Parser::parseInitializer() {
                 break;
             }
             // unexpected token: try to recover
-            if (!lex.peek()) break;
+            if (!lex.peek()) { diagnoseMissingCloseBrace(); break; }   // #203
             lex.next();
         }
         return init;
@@ -3402,18 +4350,20 @@ InitializerPtr Parser::parseInitializer() {
     // Otherwise parse as an assignment-expression
     init->kind = Initializer::Kind::Expr;
     init->expr = parseAssignmentExpression();
+    if (init->expr) init->span = init->expr->span;   // #213: located at its expression
     return init;
 }
 
 Designator Parser::parseDesignator() {
     Designator d;
+    if (lex.peek()) d.span = lex.peek()->span;
     if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()=="[") {
         // array-index designator
         lex.next();
         auto e = parseConditionalExpression();
         d.kind = Designator::Kind::Index;
         d.index = e;
-        if (lex.peek() && lex.peek()->kind()==TokenKind::Punctuator && lex.peek()->lexeme()=="]") lex.next();
+        expectClose("]");   // #217
             // designator index expression recorded; semantic checks (constantness) moved to Semantic
             return d;
     }
@@ -3423,6 +4373,7 @@ Designator Parser::parseDesignator() {
         if (lex.peek() && lex.peek()->kind()==TokenKind::Identifier) {
             d.kind = Designator::Kind::Member;
             d.member = lex.peek()->lexeme();
+            d.nameSpan = lex.peek()->span;   // #209
             lex.next();
         } else {
             wvmcc::Diagnostic diag;

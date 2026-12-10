@@ -4,6 +4,8 @@
 // expression statement). A forward-progress guard now guarantees termination,
 // and the comma-operator case parses correctly. Each case below must return
 // from parseTranslationUnit(); a reintroduced hang trips the ctest TIMEOUT.
+// Also covers the struct-member loop, which spun on a member followed by a
+// token nothing consumes (e.g. a GNU attribute's leftover `)`).
 #include <iostream>
 #include <fstream>
 #include <cstdio>
@@ -60,6 +62,51 @@ int main() {
         if (!es) { std::cerr << "second block item is not an expression statement\n"; return 6; }
         auto be = std::dynamic_pointer_cast<BinaryExpr>(es->expr);
         if (!be || be->op != ",") { std::cerr << "expression statement is not a comma expression\n"; return 7; }
+    }
+
+    // A struct member followed by a token no member parse consumes used to spin
+    // parseStructDeclarationList forever. Each must terminate with exactly one
+    // "expected ';'" diagnostic for the member.
+    const char *strayMember[] = {
+        "struct S { int z ); };\n",
+        "struct S { int z ] ; };\n",
+        "struct S { int z = 3; };\n",
+        "struct S { int z(( x)); };\n",
+        "struct S { int z ); int y; };\n",
+    };
+    for (const char *src : strayMember) {
+        const std::string fname = "temp_no_hang_test.c";
+        { std::ofstream ofs(fname); ofs << src; }
+        Preprocessor pp;
+        if (!pp.open(fname)) { std::remove(fname.c_str()); return 8; }
+        Lexer lex(pp);
+        Parser parser(lex);
+        parser.parseTranslationUnit();   // must terminate (no hang)
+        std::remove(fname.c_str());
+        int expected = 0;
+        for (const auto &d : parser.getDiagnostics())
+            if (d.message == "expected ';' at end of member declaration") ++expected;
+        if (expected != 1) {
+            std::cerr << "stray member token: " << expected
+                      << " \"expected ';'\" diagnostic(s), expected 1, for: " << src;
+            return 9;
+        }
+    }
+
+    // The same hang reached through a GNU attribute on a struct member, which
+    // the member parse does not recognise. Only termination is asserted: what
+    // a member attribute should mean is not decided yet.
+    const char *attrMember[] = {
+        "struct S { __attribute__((dummy)) int z; };\n",
+        "struct S { int __attribute__((dummy)) z; };\n",
+        "struct S { int z __attribute__((dummy)); };\n",
+        "struct S { int y, __attribute__((dummy)) z; };\n",
+        "struct S { int z : 3 __attribute__((dummy)); };\n",
+        "struct X2 { int w; unsigned long __attribute__((dummy)) z; };\n",
+    };
+    for (const char *src : attrMember) {
+        size_t n = 0;
+        if (!parse_src(src, n)) { std::cerr << "parse returned null for: " << src; return 10; }
     }
 
     std::cout << "parser-no-hang: OK" << std::endl;

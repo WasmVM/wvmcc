@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
+#include <functional>
 #include "../parser/AST.hpp"
 
 namespace wvmcc::codegen {
@@ -36,15 +37,16 @@ public:
     // Cache a computed layout
     void cacheLayout(const wvmcc::parser::StructOrUnionSpecifier* structSpec, const StructLayout& layout);
 
+    // #301: the size and alignment of the type a member's typedef-name
+    // specifiers name (TypeMap sets it from Semantic). False when unresolved.
+    using TypedefSizer = std::function<bool(const wvmcc::parser::DeclarationSpecifiers&, size_t&, size_t&)>;
+    void setTypedefSizer(TypedefSizer f) { typedefSizer_ = std::move(f); }
+
 private:
+    TypedefSizer typedefSizer_;
     // Map from struct/union specifiers to their computed layouts
     std::unordered_map<const wvmcc::parser::StructOrUnionSpecifier*, StructLayout> layoutCache_;
     
-    // Helper to compute field offsets with proper alignment
-    size_t computeFieldOffset(const std::vector<wvmcc::parser::StructMember>& members, 
-                              size_t currentOffset, 
-                              const wvmcc::parser::StructMember& member,
-                              size_t* maxAlignment);
 };
 
 } // namespace wvmcc::codegen

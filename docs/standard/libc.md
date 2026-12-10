@@ -25,8 +25,10 @@ Schema: **ID · Spec § · Entity · Kind · Test case · Category · Status · 
 > *types and macros* (the wide-character/IO *functions* remain deferred — only the "C" locale is
 > supported). `<complex.h>`,
 > `<tgmath.h>`, `<stdatomic.h>`, `<threads.h>`, `<fenv.h>`,
-> `<locale.h>`, `<signal.h>`, `<setjmp.h>` are `deferred`/`by-design` per
-> `docs/spec.md`.
+> `<locale.h>`, `<signal.h>` are `deferred`/`by-design` per
+> `docs/spec.md`. `<setjmp.h>` is supported as of #133, and needs libc: the tag
+> a nonlocal jump travels on is defined by `setjmp.c`, so setjmp is unavailable
+> under `-ffreestanding`.
 
 ---
 
@@ -49,10 +51,10 @@ ones are `#if`-usable. Values follow IEEE-754 binary32/binary64 with `long doubl
 | `LIBC-float-DECIMAL_DIG-01` | 5.2.4.2.2p11 | DECIMAL_DIG | obj-macro | Widest-type round-trip decimal digits (≥ 10) | B-impl | supported | static-assert | |
 | `LIBC-float-FLT_MIN_EXP-01` | 5.2.4.2.2p11 | FLT_MIN_EXP / *_MIN_EXP / *_MAX_EXP | obj-macro | Min/max binary exponents per type | B-impl | supported | static-assert | |
 | `LIBC-float-FLT_MIN_10_EXP-01` | 5.2.4.2.2p11 | FLT_MIN_10_EXP / *_MAX_10_EXP | obj-macro | Min/max decimal exponents (≤ -37 / ≥ +37) | B-impl | supported | static-assert | |
-| `LIBC-float-FLT_MAX-01` | 5.2.4.2.2p12 | FLT_MAX / DBL_MAX / LDBL_MAX | obj-macro | Max finite value (≥ 1E37) | B-impl | supported | static-assert | |
-| `LIBC-float-FLT_MIN-01` | 5.2.4.2.2p13 | FLT_MIN / DBL_MIN / LDBL_MIN | obj-macro | Min normalized value (≤ 1E-37) | B-impl | supported | static-assert | |
-| `LIBC-float-FLT_EPSILON-01` | 5.2.4.2.2p13 | FLT_EPSILON / DBL_EPSILON / LDBL_EPSILON | obj-macro | Difference 1 → next representable | B-impl | supported | static-assert | |
-| `LIBC-float-FLT_TRUE_MIN-01` | 5.2.4.2.2p13 | FLT_TRUE_MIN / *_TRUE_MIN | obj-macro | Min positive (subnormal) value | B-impl | supported | static-assert | subnormal literals now lex via strtod (no underflow-to-0) |
+| `LIBC-float-FLT_MAX-01` | 5.2.4.2.2p12 | FLT_MAX / DBL_MAX / LDBL_MAX | obj-macro | Max finite value (≥ 1E37) | B-impl | supported | exit | |
+| `LIBC-float-FLT_MIN-01` | 5.2.4.2.2p13 | FLT_MIN / DBL_MIN / LDBL_MIN | obj-macro | Min normalized value (≤ 1E-37) | B-impl | supported | exit | |
+| `LIBC-float-FLT_EPSILON-01` | 5.2.4.2.2p13 | FLT_EPSILON / DBL_EPSILON / LDBL_EPSILON | obj-macro | Difference 1 → next representable | B-impl | supported | exit | |
+| `LIBC-float-FLT_TRUE_MIN-01` | 5.2.4.2.2p13 | FLT_TRUE_MIN / *_TRUE_MIN | obj-macro | Min positive (subnormal) value | B-impl | supported | exit | subnormal literals now lex via strtod (no underflow-to-0) |
 | `LIBC-float-FLT_HAS_SUBNORM-01` | 5.2.4.2.2p10 | FLT_HAS_SUBNORM / *_HAS_SUBNORM | obj-macro | Subnormal support flag | B-impl | supported | static-assert | IEEE-754 → 1 |
 
 ## `<iso646.h>` (7.9)
@@ -61,7 +63,7 @@ Alternative spellings — eleven object-like macros for operator tokens.
 
 | ID | Spec § | Entity | Kind | Test case | Category | Status | Verify | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `LIBC-iso646-and-01` | 7.9p1 | and / and_eq / bitand / bitor / compl / not / not_eq / or / or_eq / xor / xor_eq | obj-macro | Each expands to its operator (`and`→`&&`, `bitand`→`&`, `compl`→`~`, …) | Positive | supported | static-assert | header in `runtime/include`; all eleven spellings asserted |
+| `LIBC-iso646-and-01` | 7.9p1 | and / and_eq / bitand / bitor / compl / not / not_eq / or / or_eq / xor / xor_eq | obj-macro | Each expands to its operator (`and`→`&&`, `bitand`→`&`, `compl`→`~`, …) | Positive | supported | exit | header in `runtime/include`; all eleven spellings asserted |
 
 ## `<limits.h>` (7.10)
 
@@ -87,7 +89,7 @@ Sizes of integer types — all `obj-macro` ICEs. Values follow wvmcc's LP64 mode
 
 | ID | Spec § | Entity | Kind | Test case | Category | Status | Verify | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `LIBC-stdalign-alignas-01` | 7.15p2 | alignas | obj-macro | Expands to `_Alignas` | Positive | supported | static-assert | header in `runtime/include`; runtime over-alignment still partial |
+| `LIBC-stdalign-alignas-01` | 7.15p2 | alignas | obj-macro | Expands to `_Alignas` | Positive | supported | static-assert | header in `runtime/include`; run-time over-alignment holds (#177, measured hosted and `-ffreestanding`): an `alignas(64)` static and automatic object and an `alignas(32)` member are placed at addresses of that alignment, and `alignof` of the struct is 32; `_Alignas` placement is guarded by `lang-6.7.5-01-runtime` (#169) |
 | `LIBC-stdalign-alignof-01` | 7.15p2 | alignof | obj-macro | Expands to `_Alignof` | Positive | supported | static-assert | header in `runtime/include` (the `_Alignof`-in-ICE side, #81, is fixed) |
 | `LIBC-stdalign-defined-01` | 7.15p3 | __alignas_is_defined / __alignof_is_defined | obj-macro | Each defined as `1` | Positive | supported | static-assert | header in `runtime/include` |
 
@@ -114,10 +116,11 @@ Sizes of integer types — all `obj-macro` ICEs. Values follow wvmcc's LP64 mode
 
 | ID | Spec § | Entity | Kind | Test case | Category | Status | Verify | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `LIBC-stddef-size_t-01` | 7.19p2 | size_t | type | Unsigned `sizeof` result type | B-impl | supported | static-assert | LP64: 64-bit. `#define` (typedef-gap workaround). Size check via `sizeof` verified (#81 fixed) |
+| `LIBC-stddef-size_t-01` | 7.19p2 | size_t | type | Unsigned `sizeof` result type | B-impl | supported | static-assert | LP64: 64-bit. A `typedef` since #174 (e) (was a `#define` working around a typedef→i32 gap that no longer exists). Size check via `sizeof` verified (#81 fixed) |
 | `LIBC-stddef-ptrdiff_t-01` | 7.19p2 | ptrdiff_t | type | Signed pointer-difference type | B-impl | supported | static-assert | LP64: 64-bit signed. Size check verified (#81 fixed) |
 | `LIBC-stddef-max_align_t-01` | 7.19p2 | max_align_t | type | Type with the greatest fundamental alignment | B-impl | supported | static-assert | `typedef struct {…} max_align_t` in `<stddef.h>`, `_Alignof == 8` |
-| `LIBC-stddef-wchar_t-01` | 7.19p2 | wchar_t | type | Wide-character type | B-impl | supported | static-assert | wvmcc `wchar_t` = `int` (`#define`), a conforming 32-bit integer type (7.19p2); `sizeof`/sign checks evaluate (#81 fixed). Wide-char *library* support is separate (`<wchar.h>` rows) |
+| `LIBC-stddef-wchar_t-01` | 7.19p2 | wchar_t | type | Wide-character type | B-impl | supported | static-assert | wvmcc `wchar_t` = `int` (a `typedef` since #174 (e)), a conforming 32-bit integer type (7.19p2); `sizeof`/sign checks evaluate (#81 fixed). Wide-char *library* support is separate (`<wchar.h>` rows) |
+| `LIBC-stddef-names-01` | 7.19p2, 7.1.3p1 | size_t, ptrdiff_t, wchar_t | type | The names are types, not macros: a block-scope object may be named `size_t`, `ptrdiff_t` or `wchar_t` (#174 e) | Positive | supported | exit | the type is visible again after the block |
 | `LIBC-stddef-NULL-01` | 7.19p3 | NULL | obj-macro | A null pointer constant | Positive | supported | exit | `(void*)0`; verified at runtime (pointer comparison is not an ICE) |
 | `LIBC-stddef-offsetof-01` | 7.19p3 | offsetof | fn-macro | Byte offset of a member | Positive | supported | exit | wvmcc's `offsetof` is the null-pointer trick → address constant, **not an ICE**; verify at runtime, not via `_Static_assert` |
 
@@ -135,7 +138,7 @@ LP64 (`docs/spec.md`).
 | `LIBC-stdint-intmax_t-01` | 7.20.1.5 | intmax_t / uintmax_t | type | Greatest-width integer types | B-impl | supported | static-assert | 64-bit; width via `sizeof` verified (#81 fixed) |
 | `LIBC-stdint-INTN_limits-01` | 7.20.2.1 | INT8_MIN … INT64_MAX / UINTN_MAX | obj-macro | Exact-width limit macros; `#if`-usable | Positive | supported | static-assert | |
 | `LIBC-stdint-INT_LEAST/FAST-01` | 7.20.2.2,7.20.2.3 | INT_LEASTN_* / INT_FASTN_* limit macros | obj-macro | Least/fast-width limit macros | Positive | supported | static-assert | |
-| `LIBC-stdint-other-limits-01` | 7.20.2.4,7.20.2.5 | INTPTR_* / INTMAX_* / PTRDIFF_* / SIZE_MAX / SIG_ATOMIC_* / WCHAR_* / WINT_* | obj-macro | Other-type limit macros (`SIZE_MAX`, `PTRDIFF_MAX`, …) | B-impl | supported | static-assert | LP64 values |
+| `LIBC-stdint-other-limits-01` | 7.20.3 | INTPTR_* / INTMAX_* / PTRDIFF_* / SIZE_MAX / SIG_ATOMIC_* / WCHAR_* / WINT_* | obj-macro | Other-type limit macros (`SIZE_MAX`, `PTRDIFF_MAX`, …) | B-impl | supported | static-assert | LP64 values; SIG_ATOMIC_* / WCHAR_* / WINT_* checked against their types (#176) |
 | `LIBC-stdint-INTN_C-01` | 7.20.4 | INT8_C … INTMAX_C / UINTN_C | fn-macro | Integer-constant builder macros yield the right type/value | Positive | supported | static-assert | value landed; type/width via `sizeof` verified (#81 fixed) |
 
 ## `<stdnoreturn.h>` (7.23)
@@ -258,8 +261,8 @@ Classification/mapping functions over the "C" locale; the argument must be repre
 | `LIBC-stdio-printf-conv-01` | 7.21.6.1 | printf (conversions) | fn | `%d %i %u %o %x %X %c %s %p %%` produce correct output | Positive | supported | stdout | |
 | `LIBC-stdio-printf-float-01` | 7.21.6.1 | printf (`%f %e %g %a`) | fn | Floating conversions, incl. `nan`/`inf` | Positive | supported | stdout | hand-rolled float formatting |
 | `LIBC-stdio-printf-flags-01` | 7.21.6.1 | printf (flags/width/precision/length) | fn | `-+ 0#`, width, precision, `l`/`ll`/`h`/`z` modifiers | Positive | supported | stdout | |
-| `LIBC-stdio-vprintf-01` | 7.21.6.8–7.21.6.14 | vprintf / vfprintf / vsprintf / vsnprintf | fn | `va_list` formatted-output variants | Positive | supported | stdout | |
-| `LIBC-stdio-scanf-01` | 7.21.6.2,7.21.6.4,7.21.6.7 | scanf / fscanf / sscanf | fn | Formatted input | Positive | deferred | none | scanf family not implemented |
+| `LIBC-stdio-vprintf-01` | 7.21.6.8,7.21.6.10,7.21.6.12,7.21.6.13 | vprintf / vfprintf / vsprintf / vsnprintf | fn | `va_list` formatted-output variants | Positive | supported | stdout | |
+| `LIBC-stdio-scanf-01` | 7.21.6.2,7.21.6.4,7.21.6.7,7.21.6.9,7.21.6.11,7.21.6.14 | scanf / fscanf / sscanf / vfscanf / vscanf / vsscanf | fn | Formatted input | Positive | deferred | none | scanf family not implemented |
 | `LIBC-stdio-fopen-01` | 7.21.5.3 | fopen | fn | Opens a file in a given mode | Positive | supported | exit | via `sys_fs.open` |
 | `LIBC-stdio-fclose-01` | 7.21.5.1 | fclose | fn | Flushes and closes a stream | Positive | supported | exit | implemented in `runtime/src/stdio_core.c` |
 | `LIBC-stdio-freopen-01` | 7.21.5.4 | freopen | fn | Reassociates a stream with a new file | Positive | supported | exit | |
@@ -290,6 +293,7 @@ errno contract: `math_errhandling == MATH_ERRNO`; domain → `EDOM`+NaN, pole/ov
 | `LIBC-math-HUGE_VAL-01` | 7.12p3 | HUGE_VAL / HUGE_VALF / HUGE_VALL / INFINITY / NAN | obj-macro | Defined; `INFINITY`/`NAN` are IEEE values | Positive | supported | exit | |
 | `LIBC-math-FP_classes-01` | 7.12p6 | FP_INFINITE / FP_NAN / FP_NORMAL / FP_SUBNORMAL / FP_ZERO | obj-macro | Distinct ICE classification values | Positive | supported | static-assert | |
 | `LIBC-math-errhandling-01` | 7.12p9 | math_errhandling / MATH_ERRNO / MATH_ERREXCEPT | obj-macro | Defined; error-reporting mechanism | B-impl | supported | static-assert | `docs/spec.md`: errno-based → `math_errhandling == MATH_ERRNO` |
+| `LIBC-math-FP_ILOGB-01` | 7.12p8 | FP_ILOGB0 / FP_ILOGBNAN | obj-macro | Values `ilogb` returns for 0 and for NaN | B-impl | supported | exit | both `INT_MIN`, as `ilogb` returns; `libc-math-fl-values` (#176) |
 | `LIBC-math-fpclassify-01` | 7.12.3.1 | fpclassify | fn-macro | Classifies a floating value | Positive | supported | exit | |
 | `LIBC-math-isnan-01` | 7.12.3.4 | isnan | fn-macro | True for NaN | Positive | supported | exit | |
 | `LIBC-math-isinf-01` | 7.12.3.3 | isinf | fn-macro | True for ±∞ | Positive | supported | exit | |
@@ -303,12 +307,12 @@ errno contract: `math_errhandling == MATH_ERRNO`; domain → `EDOM`+NaN, pole/ov
 | `LIBC-math-erf-01` | 7.12.8 | erf / erfc / lgamma / tgamma (+ f/l) | fn | Error and gamma functions | Positive | deferred | none | not implemented |
 | `LIBC-math-round-01` | 7.12.9 | ceil / floor / trunc / round / lround / llround / nearbyint / rint / lrint / llrint (+ f/l) | fn | Nearest-integer functions | Positive | supported | exit | pure-C bit-twiddling (no wasm rounding intrinsics); `round` halves away from zero, `rint`/`nearbyint` to-nearest-even |
 | `LIBC-math-fmod-01` | 7.12.10 | fmod / remainder / remquo (+ f/l) | fn | Remainder functions | Positive | supported | exit | exact shift-and-subtract; `remainder` ties to even |
-| `LIBC-math-manip-01` | 7.12.11 | copysign / nan / nextafter / nexttoward (+ f/l) | fn | Manipulation functions | Positive | supported | exit | bit-pattern stepping; `nexttoward` == `nextafter` (long double == double) |
+| `LIBC-math-manip-01` | 7.12.11 | copysign / nan / nextafter / nexttoward (+ f/l) | fn | Manipulation functions | Positive | supported | exit | bit-pattern stepping; `nexttoward` == `nextafter` (long double == double); `nextafterf`/`nexttowardf` step one float (#176) |
 | `LIBC-math-fmax-01` | 7.12.12 | fdim / fmax / fmin (+ f/l) | fn | Max/min/positive-difference | Positive | supported | exit | NaN treated as missing data (F.10.9) |
 | `LIBC-math-fma-01` | 7.12.13 | fma (+ f/l) | fn | Fused multiply-add | Positive | supported | exit | scaled double-double; single-rounding holds incl. the subnormal tie case |
 | `LIBC-math-compare-01` | 7.12.14 | isgreater / isgreaterequal / isless / islessequal / islessgreater / isunordered | fn-macro | Quiet comparison macros | Positive | supported | exit | |
 | `LIBC-math-errno-01` | 7.12.1 | (all) | fn | Domain/range errors set `errno`/raise FE exceptions per `math_errhandling` | B-impl | supported | exit | `math_errhandling == MATH_ERRNO`; EDOM on domain, ERANGE on pole/overflow, underflow silent (`docs/spec.md`, #112; `errno_math.c`) |
-| `LIBC-math-FP_CONTRACT-01` | 7.12.2 | FP_CONTRACT | pragma | Controls expression contraction | B-impl | deferred | none | `docs/spec.md`: no contraction |
+| `LIBC-math-FP_CONTRACT-01` | 7.12.2 | FP_CONTRACT | pragma | Controls expression contraction | B-impl | by-design | none | `docs/spec.md`: no contraction; pragma accepted with no effect (`LANG-6.5-07`, `LANG-6.10.6-03`) |
 
 ## `<time.h>` (7.27)
 
@@ -347,7 +351,7 @@ Complex arithmetic — a conditional feature wvmcc does not provide (`__STDC_NO_
 | `LIBC-complex-CMPLX-01` | 7.3.9.3 | CMPLX / CMPLXF / CMPLXL | fn-macro | Build a complex value | Positive | by-design | none | unsupported |
 | `LIBC-complex-manip-01` | 7.3.9 | creal / cimag / conj / cproj / carg / cabs (+ f/l) | fn | Manipulation functions | Positive | by-design | none | unsupported |
 | `LIBC-complex-math-01` | 7.3.5–7.3.8 | csin / ccos / cexp / clog / cpow / csqrt / … (+ f/l) | fn | Complex trig/exp/power | Positive | by-design | none | unsupported |
-| `LIBC-complex-CX_LIMITED_RANGE-01` | 7.3.4 | CX_LIMITED_RANGE | pragma | Range-reduction pragma | B-impl | by-design | none | unsupported |
+| `LIBC-complex-CX_LIMITED_RANGE-01` | 7.3.4 | CX_LIMITED_RANGE | pragma | Range-reduction pragma | B-impl | by-design | none | `__STDC_NO_COMPLEX__`; pragma accepted with no effect (`docs/spec.md`, `LANG-6.10.6-03`) |
 
 ## `<fenv.h>` (7.6)
 
@@ -359,7 +363,7 @@ Floating-point environment access — deferred; WasmVM exposes no FP status/cont
 | `LIBC-fenv-except-01` | 7.6.2 | feclearexcept / feraiseexcept / fegetexceptflag / fesetexceptflag / fetestexcept | fn | FP exception flags | Positive | deferred | none | |
 | `LIBC-fenv-round-01` | 7.6.3 | fegetround / fesetround | fn | Rounding-mode control | Positive | deferred | none | round-to-nearest fixed |
 | `LIBC-fenv-env-01` | 7.6.4 | fegetenv / fesetenv / feholdexcept / feupdateenv | fn | Whole-environment control | Positive | deferred | none | |
-| `LIBC-fenv-access-01` | 7.6.1 | FENV_ACCESS | pragma | Access pragma | B-impl | deferred | none | |
+| `LIBC-fenv-access-01` | 7.6.1 | FENV_ACCESS | pragma | Access pragma | B-impl | deferred | none | pragma accepted with no effect; default state off (`docs/spec.md`, `LANG-6.10.6-03`); `<fenv.h>` not provided |
 
 ## `<locale.h>` (7.11)
 
@@ -374,13 +378,38 @@ Only the `"C"` locale is supported (`docs/spec.md`).
 
 ## `<setjmp.h>` (7.13)
 
-Nonlocal jumps — unsupported (`docs/spec.md`).
+Nonlocal jumps, carried by a Wasm exception tag: `longjmp` throws
+`env.__wvmcc_longjmp` and every function that calls `setjmp` catches it. The tag
+is defined and exported by `setjmp.c`, so `<setjmp.h>` needs libc and is not
+available under `-ffreestanding`.
+
+`<setjmp.h>` defines the macro `setjmp` (7.13p1). 7.13p3 leaves it unspecified
+whether `setjmp` is a macro or an identifier declared with external linkage;
+wvmcc makes it a macro over a compiler builtin. That is wvmcc's implementation
+constraint, not a general one (other implementations provide `setjmp` as a
+function and rely on compiler support for calls that return twice): wvmcc
+produces the second return in the calling function itself, by catching the
+`longjmp` around that function's body and resuming at a label it places at
+each setjmp call, so it must recognise every call at compile time. Where an
+invocation may appear is
+restricted by 7.13.1.1p4, and wvmcc accepts exactly those contexts: the entire
+controlling expression of an `if`, `switch`, `while`, `do` or `for`; one operand
+of `==`, `!=`, `<`, `>`, `<=` or `>=` whose other operand is an integer constant
+expression, or the operand of `!`, the result being that entire controlling
+expression; or the entire expression of an expression statement, possibly cast
+to `void`. Anything else, such as `int r = setjmp(env);` or `r = setjmp(env);`
+(undefined behaviour under p5), is a compile-time error naming the paragraph;
+write, for example, `if (setjmp(env) == 0)` or `switch (setjmp(env))`.
 
 | ID | Spec § | Entity | Kind | Test case | Category | Status | Verify | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `LIBC-setjmp-jmp_buf-01` | 7.13 | jmp_buf | type | Defined | Positive | deferred | none | unsupported |
-| `LIBC-setjmp-setjmp-01` | 7.13.1.1 | setjmp | fn-macro | Saves the calling environment | Positive | deferred | none | |
-| `LIBC-setjmp-longjmp-01` | 7.13.2.1 | longjmp | fn | Nonlocal jump back to a saved environment | Positive | deferred | none | |
+| `LIBC-setjmp-jmp_buf-01` | 7.13 | jmp_buf | type | Defined | Positive | supported | exit | array type; decays when passed |
+| `LIBC-setjmp-setjmp-01` | 7.13.1.1 | setjmp | fn-macro | Saves the calling environment | Positive | supported | exit | 0 on the original call, the longjmp value on a jump |
+| `LIBC-setjmp-setjmp-02` | 7.13.1.1p4 | setjmp | fn-macro | Accepted in each context p4 lists (if, switch, while, for, `==`/`<` with a constant, `!`, expression statement, cast to void) | Positive | supported | exit | `libc-setjmp-p4-contexts` (#187) |
+| `LIBC-setjmp-setjmp-03` | 7.13.1.1p4, p5 | setjmp | fn-macro | Rejected in any other context (assignment, return, argument, operand, comparison with a non-constant, for step, for clause-1) | Negative | supported | compile-fail | `libc-setjmp-outside-p4-1`..`-10` (#187), `-11`..`-13` (#204); undefined under p5 |
+| `LIBC-setjmp-longjmp-01` | 7.13.2.1 | longjmp | fn | Nonlocal jump back to a saved environment | Positive | supported | exit | `longjmp(env, 0)` arrives as 1 (p4) |
+| `LIBC-setjmp-longjmp-02` | 7.13.2.1 | longjmp | fn | Passes through an intervening frame that has its own setjmp | Positive | supported | exit | the intervening catch rethrows |
+| `LIBC-setjmp-longjmp-03` | 7.13.2.1p2 | longjmp | fn | A VLA live at the setjmp call survives the longjmp back to it | Positive | supported | exit | `libc-setjmp-longjmp-live-vla` (#298) |
 
 ## `<signal.h>` (7.14)
 
@@ -405,11 +434,11 @@ Atomics — a conditional feature, deferred (`__STDC_NO_ATOMICS__` defined, `doc
 
 ## `<tgmath.h>` (7.25)
 
-Type-generic math — deferred; requires `_Generic` (deferred) and `<complex.h>` (by-design).
+Type-generic math — deferred: `<tgmath.h>` is not provided, and `erf`/`erfc`/`lgamma`/`tgamma` are deferred (`LIBC-math-erf-01`); the complex-capable macros depend on `<complex.h>` (by-design).
 
 | ID | Spec § | Entity | Kind | Test case | Category | Status | Verify | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `LIBC-tgmath-real-01` | 7.25p2 | sin / cos / sqrt / pow / … (type-generic) | fn-macro | Dispatch a real-math call by argument type | Positive | deferred | none | needs `_Generic` |
+| `LIBC-tgmath-real-01` | 7.25p2 | sin / cos / sqrt / pow / … (type-generic) | fn-macro | Dispatch a real-math call by argument type | Positive | deferred | none | `<tgmath.h>` is not provided (`#include <tgmath.h>`: include file not found). `_Generic` is supported, and `<math.h>` declares the double, float and long double forms of every real function 7.25p4–p5 names except `erf`/`erfc`/`lgamma`/`tgamma` (`LIBC-math-erf-01`, deferred); the complex-capable macros depend on complex (`LIBC-tgmath-complex-01`, by-design) |
 | `LIBC-tgmath-complex-01` | 7.25p2 | (complex-capable generic macros) | fn-macro | Dispatch real/complex by type | Positive | by-design | none | complex unsupported |
 
 ## `<threads.h>` (7.26)

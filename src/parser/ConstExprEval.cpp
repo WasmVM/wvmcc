@@ -1,5 +1,7 @@
 #include "ConstExprEval.hpp"
 #include "AST.hpp"
+#include "Semantic.hpp"
+#include <algorithm>
 #include <cstdint>
 
 namespace wvmcc::parser {
@@ -14,7 +16,32 @@ namespace {
 struct ICEValue {
     long long v{0};
     bool isUnsigned{false};
+    // #244: the width of the value's type: false for int / unsigned int (32
+    // bits), true for long / long long / size_t (64 bits). A narrower type is
+    // promoted to int before it is used (6.3.1.1p2), so these are the only two.
+    bool is64{false};
 };
+
+// #244: the type of a value, for the usual arithmetic conversions.
+struct ICEType { bool uns; bool is64; };
+
+// The common type of two promoted integer operands (6.3.1.8p1): the wider
+// type wins; at the same width, unsigned wins. A 64-bit type can represent
+// every value of a 32-bit one (LP64), so with different widths the 64-bit
+// operand's signedness decides.
+static ICEType commonICEType(const ICEValue &a, const ICEValue &b) {
+    if (a.is64 == b.is64) return { a.isUnsigned || b.isUnsigned, a.is64 };
+    return a.is64 ? ICEType{ a.isUnsigned, true } : ICEType{ b.isUnsigned, true };
+}
+
+// A value converted to type t: an unsigned 32-bit result is reduced modulo
+// 2^32 (6.3.1.3p2). A signed value is kept as it is: signed overflow is
+// undefined (6.5p5) and its handling is not changed here.
+static long long convICE(long long v, ICEType t) {
+    if (t.uns && !t.is64) return (long long)(std::uint32_t)v;
+    return v;
+}
+static ICEValue mkICE(long long v, ICEType t) { return ICEValue{ convICE(v, t), t.uns, t.is64 }; }
 
 using STS = DeclarationSpecifiers::SimpleTypeSpecifier;
 
@@ -23,6 +50,8 @@ using STS = DeclarationSpecifiers::SimpleTypeSpecifier;
 // threaded compiler, so a plain file-scope pointer suffices.
 static ConstExprEvaluator::TypeResolver *g_typeResolver = nullptr;
 static ConstExprEvaluator::AlignResolver *g_alignResolver = nullptr;
+// #322: the active value resolver (see ValueResolverScope), or null.
+static ConstExprEvaluator::ValueResolver *g_valueResolver = nullptr;
 
 // Forward declarations for the mutually-recursive size/align helpers.
 static long long suByteSize(const std::shared_ptr<StructOrUnionSpecifier> &su, bool wantAlign);
@@ -31,9 +60,17 @@ static long long typeNodeSize(const TypeNodePtr &t, bool wantAlign);
 // Forward declarations for the mutually-recursive constant evaluators.
 static std::optional<ICEValue> evalICE(const ExprPtr &e);
 // Fold a floating-point constant expression to a double, or nullopt if it is
-// not a constant arithmetic expression. Used for the relational/equality
-// folding relaxation (see evalICE's Binary case).
+// not a constant arithmetic expression. Used only while folding an arithmetic
+// constant expression (see g_foldArithmetic and evalICE's Binary case).
 static std::optional<double> foldDouble(const ExprPtr &e);
+
+// #280: false while evaluating an integer constant expression, which follows
+// 6.6p6 exactly: a floating constant is an operand only as the immediate
+// operand of a cast to an integer type, so `1.0 < 2.0` is not one. True while
+// ConstExprEvaluator::foldIntegerArithmeticConstant folds the value of an
+// arithmetic constant expression of integer type (6.6p8), whose operands may
+// be floating constants, so `static int s = 1.0 < 2.0;` gets its value.
+static bool g_foldArithmetic = false;
 
 // LP64 scalar sizing, mirroring codegen/TypeMap (kept self-contained so the
 // parser layer does not depend on codegen). `wantAlign` selects alignment
@@ -157,12 +194,7 @@ static long long suByteSize(const std::shared_ptr<StructOrUnionSpecifier> &su, b
 
         // 6.7.5p6/p7: an _Alignas on this member raises its alignment to the
         // strictest value specified (an explicit `_Alignas(0)` has no effect).
-        long long memberAlignas = 0;
-        for (const auto &ae : m.specifiers.alignExprs) {
-            if (!ae) continue;
-            auto av = ConstExprEvaluator::evalIntegerConstantExpr(ae);
-            if (av.has_value() && *av > memberAlignas) memberAlignas = *av;
-        }
+        long long memberAlignas = ConstExprEvaluator::declaredAlignment(m.specifiers);
 
         if (m.declarators.empty()) {
             // Anonymous member (e.g. anonymous struct/union): use base type.
@@ -319,7 +351,7 @@ static bool applyIntegerCast(const TypeNodePtr &target, ICEValue in, ICEValue &o
     }
     if (hasLong) {
         // long / long long → 64-bit; just carry signedness.
-        out = { v, hasUnsigned };
+        out = { v, hasUnsigned, true };
         return true;
     }
     // int (default): 32-bit.
@@ -443,8 +475,18 @@ static TypeNodePtr inferExprType(const ExprPtr &e) {
             tn->simple = std::move(specs);
             return tn;
         }
-        case Expr::Kind::Char:
-            return mkBuiltin({STS::Int}); // a character constant has type int (6.4.4.4p10)
+        case Expr::Kind::Char: {
+            // A character constant has type int (6.4.4.4p10); #168: a prefixed
+            // one has type wchar_t, char16_t or char32_t (p11).
+            auto cl = std::static_pointer_cast<CharLiteral>(e);
+            if (cl->prefix) {
+                auto tn = std::make_shared<TypeNode>();
+                tn->kind = TypeNode::Kind::Builtin;
+                tn->simple = literalElementSpecs(cl->prefix);
+                return tn;
+            }
+            return mkBuiltin({STS::Int});
+        }
         case Expr::Kind::Float: {
             auto fl = std::static_pointer_cast<FloatLiteral>(e);
             return fl->isFloat ? mkBuiltin({STS::Float}) : mkBuiltin({STS::Double});
@@ -525,10 +567,9 @@ static TypeNodePtr inferExprType(const ExprPtr &e) {
 
 // Fold an arithmetic constant expression to a double. Handles floating and
 // integer constants and the arithmetic operators; returns nullopt for anything
-// non-constant. This supports comparing floating constants in an ICE (see the
-// relational branch of evalICE) — a wvmcc relaxation of the strict 6.6p6 rule
-// (which only permits floating constants as the immediate operand of a cast),
-// matching what the standard test suite expects.
+// non-constant. It backs the comparison of floating operands in an arithmetic
+// constant expression (6.6p8; see the relational branch of evalICE), which is
+// never an integer constant expression (6.6p6).
 static std::optional<double> foldDouble(const ExprPtr &e) {
     if (!e) return std::nullopt;
     switch (e->kind) {
@@ -539,8 +580,12 @@ static std::optional<double> foldDouble(const ExprPtr &e) {
             return il->isUnsigned ? (double)(unsigned long long)il->value
                                   : (double)il->value;
         }
-        case Expr::Kind::Char:
-            return (double)std::static_pointer_cast<CharLiteral>(e)->value;
+        case Expr::Kind::Char: {
+            auto cl = std::static_pointer_cast<CharLiteral>(e);
+            return cl->prefix ? (double)(cl->prefix == 'L' ? (long long)(std::int32_t)cl->wvalue
+                                                           : (long long)cl->wvalue)
+                              : (double)cl->value;
+        }
         case Expr::Kind::Unary: {
             auto ue = std::static_pointer_cast<UnaryExpr>(e);
             auto v = foldDouble(ue->rhs);
@@ -586,10 +631,15 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
     switch (e->kind) {
         case Expr::Kind::Integer: {
             auto il = std::static_pointer_cast<IntegerLiteral>(e);
-            return ICEValue{ il->value, il->isUnsigned };
+            // #244: a long / long long constant (by suffix or by value) is 64-bit.
+            return ICEValue{ il->value, il->isUnsigned, il->isLong || il->isLongLong };
         }
         case Expr::Kind::Char: {
             auto cl = std::static_pointer_cast<CharLiteral>(e);
+            // #168: char16_t promotes to int; char32_t is unsigned int; wchar_t int.
+            if (cl->prefix == 'U') return ICEValue{ (long long)cl->wvalue, true };
+            if (cl->prefix == 'L') return ICEValue{ (long long)(std::int32_t)cl->wvalue, false };
+            if (cl->prefix == 'u') return ICEValue{ (long long)cl->wvalue, false };
             return ICEValue{ (long long)cl->value, false };
         }
         case Expr::Kind::Unary: {
@@ -599,9 +649,9 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             // address-of / deref / etc. are not integer constants
             auto v = evalICE(ue->rhs);
             if (!v.has_value()) return std::nullopt;
-            if (ue->op == "-") return ICEValue{ -v->v, v->isUnsigned };
+            if (ue->op == "-") return mkICE(-v->v, ICEType{ v->isUnsigned, v->is64 });
             if (ue->op == "+") return *v;
-            if (ue->op == "~") return ICEValue{ ~v->v, v->isUnsigned };
+            if (ue->op == "~") return mkICE(~v->v, ICEType{ v->isUnsigned, v->is64 });
             if (ue->op == "!") return ICEValue{ (long long)(!v->v), false };
             return std::nullopt;
         }
@@ -634,6 +684,8 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
         }
         case Expr::Kind::Sizeof: {
             auto so = std::static_pointer_cast<SizeofExpr>(e);
+            // #246: the semantic pass's value for a file-scope initializer.
+            if (so->constValue.has_value()) return ICEValue{ *so->constValue, true };
             TypeNodePtr opType;
             if (so->typeSpecs.has_value()) {
                 opType = typeNodeFromSpecs(*so->typeSpecs);
@@ -646,7 +698,8 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
                     // String literal has type char[len+1]; value is the decoded
                     // content (escapes resolved), so size is value.size()+1.
                     auto sl = std::static_pointer_cast<StringLiteral>(so->expr);
-                    return ICEValue{ (long long)sl->value.size() + 1, true };
+                    // #168: elements of the literal's type, not bytes.
+                    return ICEValue{ ((long long)sl->elementCount() + 1) * sl->elemSize, true, true };
                 }
                 opType = inferExprType(so->expr);
             } else {
@@ -656,7 +709,7 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             long long s = typeNodeSize(opType, /*wantAlign=*/false);
             if (s < 0) return std::nullopt; // incomplete / VLA / unresolvable
             // size_t is unsigned.
-            return ICEValue{ s, true };
+            return ICEValue{ s, true, true };
         }
         case Expr::Kind::AlignOf: {
             auto ao = std::static_pointer_cast<AlignOfExpr>(e);
@@ -667,13 +720,13 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             if (ao->expr) {
                 if (g_alignResolver) {
                     auto av = (*g_alignResolver)(ao->expr);
-                    if (av.has_value()) return ICEValue{ *av, true };
+                    if (av.has_value()) return ICEValue{ *av, true, true };
                 }
                 TypeNodePtr t = inferExprType(ao->expr);
                 if (!t) return std::nullopt;
                 long long a = typeNodeSize(t, /*wantAlign=*/true);
                 if (a < 0) return std::nullopt;
-                return ICEValue{ a, true };
+                return ICEValue{ a, true, true };
             }
             TypeNodePtr opType;
             if (ao->typeSpecs.has_value()) {
@@ -684,7 +737,7 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             if (!opType) return std::nullopt;
             long long a = typeNodeSize(opType, /*wantAlign=*/true);
             if (a < 0) return std::nullopt;
-            return ICEValue{ a, true };
+            return ICEValue{ a, true, true };
         }
         case Expr::Kind::Binary: {
             auto be = std::static_pointer_cast<BinaryExpr>(e);
@@ -709,11 +762,11 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
                 return ICEValue{ (long long)(R->v != 0), false };
             }
 
-            // Relational / equality on floating constants: when the operands are
-            // not integer-evaluable, fall back to a double fold so e.g.
-            // `FLT_EPSILON > 0` and `1.0 + DBL_EPSILON > 1.0` are constant. The
-            // result of a comparison is always int, so it is a valid ICE value.
-            {
+            // Relational / equality on floating operands, e.g. `1.0 < 2.0`: an
+            // arithmetic constant expression (6.6p8) with an int value, but not
+            // an integer constant expression (6.6p6). Only folded on behalf of
+            // foldIntegerArithmeticConstant.
+            if (g_foldArithmetic) {
                 static const char *relOps[] = {"<",">","<=",">=","==","!="};
                 bool isRel = false;
                 for (auto o : relOps) if (be->op == o) { isRel = true; break; }
@@ -736,36 +789,40 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             auto L = evalICE(be->lhs);
             auto R = evalICE(be->rhs);
             if (!L.has_value() || !R.has_value()) return std::nullopt;
-            const long long l = L->v;
-            const long long r = R->v;
-            // Result of the usual arithmetic conversions: unsigned if either
-            // operand is unsigned (both are 64-bit here in the LP64 model).
-            const bool resU = L->isUnsigned || R->isUnsigned;
+            // #244: both operands are converted to their common type (6.3.1.8),
+            // and an unsigned int result is reduced modulo 2^32, so e.g.
+            // `-1 + 0u` is 4294967295 and `-1 == 4294967295u` is 1.
+            const ICEType ct = commonICEType(*L, *R);
+            const bool resU = ct.uns;
+            const long long l = convICE(L->v, ct);
+            const long long r = convICE(R->v, ct);
 
-            if (be->op == "+") return ICEValue{ l + r, resU };
-            if (be->op == "-") return ICEValue{ l - r, resU };
-            if (be->op == "*") return ICEValue{ l * r, resU };
+            if (be->op == "+") return mkICE(l + r, ct);
+            if (be->op == "-") return mkICE(l - r, ct);
+            if (be->op == "*") return mkICE(l * r, ct);
             if (be->op == "/") {
                 if (r == 0) return std::nullopt;
-                if (resU) return ICEValue{ (long long)((unsigned long long)l / (unsigned long long)r), true };
-                return ICEValue{ l / r, false };
+                if (resU) return mkICE((long long)((unsigned long long)l / (unsigned long long)r), ct);
+                return mkICE(l / r, ct);
             }
             if (be->op == "%") {
                 if (r == 0) return std::nullopt;
-                if (resU) return ICEValue{ (long long)((unsigned long long)l % (unsigned long long)r), true };
-                return ICEValue{ l % r, false };
+                if (resU) return mkICE((long long)((unsigned long long)l % (unsigned long long)r), ct);
+                return mkICE(l % r, ct);
             }
-            if (be->op == "<<") {
-                // Result has the type of the (promoted) left operand.
-                return ICEValue{ (long long)((unsigned long long)l << (unsigned long long)r), L->isUnsigned };
+            if (be->op == "<<" || be->op == ">>") {
+                // The result has the type of the (promoted) left operand; the
+                // operands are not converted to a common type (6.5.7p3).
+                const ICEType lt{ L->isUnsigned, L->is64 };
+                const long long lv = L->v, rv = R->v;
+                if (be->op == "<<")
+                    return mkICE((long long)((unsigned long long)lv << (unsigned long long)rv), lt);
+                if (lt.uns) return mkICE((long long)((unsigned long long)lv >> (unsigned long long)rv), lt);
+                return mkICE(lv >> rv, lt);
             }
-            if (be->op == ">>") {
-                if (L->isUnsigned) return ICEValue{ (long long)((unsigned long long)l >> (unsigned long long)r), true };
-                return ICEValue{ l >> r, false };
-            }
-            if (be->op == "&") return ICEValue{ l & r, resU };
-            if (be->op == "|") return ICEValue{ l | r, resU };
-            if (be->op == "^") return ICEValue{ l ^ r, resU };
+            if (be->op == "&") return mkICE(l & r, ct);
+            if (be->op == "|") return mkICE(l | r, ct);
+            if (be->op == "^") return mkICE(l ^ r, ct);
             // Relational / equality: comparisons yield int (signed).
             if (be->op == "<")
                 return ICEValue{ (long long)(resU ? (unsigned long long)l < (unsigned long long)r : l < r), false };
@@ -785,43 +842,90 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
             if (!te->cond) return std::nullopt;
             auto c = evalICE(te->cond);
             if (!c.has_value()) return std::nullopt;
-            return c->v ? evalICE(te->thenExpr) : evalICE(te->elseExpr);
+            auto chosen = c->v ? evalICE(te->thenExpr) : evalICE(te->elseExpr);
+            if (!chosen.has_value()) return std::nullopt;
+            // #244: the result has the common type of the second and third
+            // operands (6.5.15p5), so `1 ? -1 : 2u` is 4294967295. The other
+            // operand is not evaluated (6.6p3); when it is not an integer
+            // constant (e.g. `1 / 0`), the chosen operand's type is kept.
+            auto other = c->v ? evalICE(te->elseExpr) : evalICE(te->thenExpr);
+            if (!other.has_value()) return chosen;
+            return mkICE(chosen->v, commonICEType(*chosen, *other));
         }
         case Expr::Kind::GenericSelection: {
             // _Generic (6.5.1.1): select the association whose type is
             // compatible with the controlling expression's type (which is not
             // evaluated), then evaluate the selected expression as the ICE.
             auto ge = std::static_pointer_cast<GenericSelectionExpr>(e);
-            Scalar ctrl = canonScalarOf(inferExprType(ge->controlling));
-            if (ctrl == Scalar::Unknown) return std::nullopt;
+            TypeNodePtr ctrlType = inferExprType(ge->controlling);
+            Scalar ctrl = canonScalarOf(ctrlType);
+            if (ctrl == Scalar::Unknown) {
+                // #277: a controlling expression of non-scalar type (a pointer,
+                // a struct) is matched as FunctionCodegen::selectGenericAssociation
+                // matches it at run time: top-level qualifiers dropped (6.3.2.1p2),
+                // then Semantic::typeNodesEqual. A scalar type this evaluator
+                // cannot classify (a typedef-name) stays unknown, as before.
+                auto strip = [](TypeNodePtr t) {
+                    while (t && t->kind == TypeNode::Kind::Qualified && t->pointee) t = t->pointee;
+                    return t;
+                };
+                ctrlType = strip(ctrlType);
+                // `&x` gives a pointer with no pointee here; the semantic
+                // resolver, when installed, knows the pointee.
+                if (ctrlType && ctrlType->kind == TypeNode::Kind::Pointer && !ctrlType->pointee
+                    && g_typeResolver && *g_typeResolver)
+                    ctrlType = strip((*g_typeResolver)(ge->controlling));
+                // Not known well enough to choose: no type, a scalar left
+                // unclassified, a pointer whose pointee is unknown, or a
+                // function or array (whose conversion to a pointer,
+                // 6.3.2.1p3-4, this evaluator does not do).
+                if (!ctrlType || ctrlType->kind == TypeNode::Kind::Builtin
+                    || ctrlType->kind == TypeNode::Kind::Function
+                    || ctrlType->kind == TypeNode::Kind::Array
+                    || (ctrlType->kind == TypeNode::Kind::Pointer && !ctrlType->pointee))
+                    return std::nullopt;
+                // #263: an association type-name with a parenthesized abstract
+                // declarator (`int (*)(int)`) gets its full type in
+                // Semantic::typeOfExpr, which rewrites it in place. Ask the
+                // resolver for the selection's type so that has happened before
+                // the types are compared; the result itself is not used.
+                if (g_typeResolver && *g_typeResolver) (void)(*g_typeResolver)(e);
+                const GenericAssociation *match = nullptr;
+                const GenericAssociation *dflt = nullptr;
+                for (const auto &a : ge->assocs) {
+                    if (a.isDefault) { dflt = &a; continue; }
+                    if (a.type && Semantic::genericAssocMatches(a.type, ctrlType)) { match = &a; break; }   // #320
+                }
+                if (!match) match = dflt;
+                if (!match) return std::nullopt;
+                return evalICE(match->expr);
+            }
             const GenericAssociation *chosen = nullptr;
             const GenericAssociation *deflt = nullptr;
             for (const auto &a : ge->assocs) {
                 if (a.isDefault) { deflt = &a; continue; }
+                // #320: a qualified association type (`const int`) is not
+                // compatible with the lvalue-converted controlling type.
+                if (a.type && (hasTypeQual(a.type->qual, TypeQualifier::Const)
+                               || hasTypeQual(a.type->qual, TypeQualifier::Volatile)))
+                    continue;
                 if (canonScalarOf(a.type) == ctrl) { chosen = &a; break; }
             }
             if (!chosen) chosen = deflt;
             if (!chosen) return std::nullopt;
             return evalICE(chosen->expr);
         }
-        case Expr::Kind::Index: {
-            // Subscripting a string literal with a constant index, e.g.
-            // `"&="[0]`, is an integer constant expression yielding the indexed
-            // character (the byte at value.size() is the terminating '\0').
-            auto ix = std::static_pointer_cast<IndexExpr>(e);
-            ExprPtr strE, idxE;
-            if (ix->base && ix->base->kind == Expr::Kind::String) { strE = ix->base; idxE = ix->index; }
-            else if (ix->index && ix->index->kind == Expr::Kind::String) { strE = ix->index; idxE = ix->base; }
-            else return std::nullopt;
-            auto k = evalICE(idxE);
-            if (!k.has_value()) return std::nullopt;
-            auto sl = std::static_pointer_cast<StringLiteral>(strE);
-            long long i = k->v;
-            if (i < 0 || (size_t)i > sl->value.size()) return std::nullopt; // out of range
-            // The element type is `char` (signed by default in wvmcc).
-            char c = (i == (long long)sl->value.size()) ? '\0' : sl->value[(size_t)i];
-            return ICEValue{ (long long)(std::int8_t)c, false };
+        // #322: an identifier is an operand only as an enumeration constant
+        // (6.6p6), which has type int (6.4.4.3p2); the parser folds those it
+        // can, and a value resolver supplies the others.
+        case Expr::Kind::Ident: {
+            if (!g_valueResolver || !*g_valueResolver) return std::nullopt;
+            auto v = (*g_valueResolver)(e);
+            if (!v.has_value()) return std::nullopt;
+            return ICEValue{ *v, false, false };
         }
+        // #280: a subscript, also of a string literal (`"ab"[1]`), is neither
+        // an integer nor an arithmetic constant expression (6.6p6, p8).
         default:
             return std::nullopt;
     }
@@ -830,7 +934,28 @@ static std::optional<ICEValue> evalICE(const ExprPtr &e) {
 } // namespace
 
 std::optional<long long> ConstExprEvaluator::evalIntegerConstantExpr(const ExprPtr &e) {
+    const bool saved = g_foldArithmetic;
+    g_foldArithmetic = false;
     auto r = evalICE(e);
+    g_foldArithmetic = saved;
+    if (!r.has_value()) return std::nullopt;
+    return r->v;
+}
+
+std::optional<bool> ConstExprEvaluator::integerConstantExprIsUnsigned(const ExprPtr &e) {
+    const bool saved = g_foldArithmetic;
+    g_foldArithmetic = false;
+    auto r = evalICE(e);
+    g_foldArithmetic = saved;
+    if (!r.has_value()) return std::nullopt;
+    return r->isUnsigned;
+}
+
+std::optional<long long> ConstExprEvaluator::foldIntegerArithmeticConstant(const ExprPtr &e) {
+    const bool saved = g_foldArithmetic;
+    g_foldArithmetic = true;
+    auto r = evalICE(e);
+    g_foldArithmetic = saved;
     if (!r.has_value()) return std::nullopt;
     return r->v;
 }
@@ -850,6 +975,24 @@ ConstExprEvaluator::ResolverScope::ResolverScope(TypeResolver r, AlignResolver a
 ConstExprEvaluator::ResolverScope::~ResolverScope() {
     g_typeResolver = nullptr;
     g_alignResolver = nullptr;
+}
+
+ConstExprEvaluator::ValueResolverScope::ValueResolverScope(ValueResolver r)
+    : fn_(std::move(r)), prev_(g_valueResolver) {
+    g_valueResolver = &fn_;
+}
+ConstExprEvaluator::ValueResolverScope::~ValueResolverScope() {
+    g_valueResolver = prev_;
+}
+
+long long ConstExprEvaluator::declaredAlignment(const DeclarationSpecifiers &specs) {
+    long long al = 0;
+    for (const auto &ae : specs.alignExprs) {
+        if (!ae) continue;
+        auto av = evalIntegerConstantExpr(ae);
+        if (av.has_value() && *av > al) al = *av;
+    }
+    return al;
 }
 
 std::optional<long long> ConstExprEvaluator::structMemberOffset(
@@ -889,6 +1032,9 @@ std::optional<long long> ConstExprEvaluator::structMemberOffset(
             break;
         }
         if (!baseType) return std::nullopt;
+        // #169: a member's _Alignas raises its alignment here exactly as in the
+        // size computation above, so offsetof agrees with sizeof/_Alignof.
+        const long long memberAlignas = declaredAlignment(m.specifiers);
         auto wrapped = [&](const StructDeclarator &sd) -> TypeNodePtr {
             TypeNodePtr ty = baseType;
             for (DeclaratorPtr d = sd.declarator; d;
@@ -913,6 +1059,7 @@ std::optional<long long> ConstExprEvaluator::structMemberOffset(
             long long sz = typeNodeSize(baseType, false);
             long long al = typeNodeSize(baseType, true);
             if (sz < 0 || al < 0) return std::nullopt;
+            if (memberAlignas > al) al = memberAlignas;
             if (!isUnion) {
                 if (al > 0 && offset % al != 0) offset += al - offset % al;
                 offset += sz;
@@ -925,6 +1072,7 @@ std::optional<long long> ConstExprEvaluator::structMemberOffset(
             long long sz = typeNodeSize(ty, false);
             long long al = typeNodeSize(ty, true);
             if (sz < 0 || al < 0) return std::nullopt;
+            if (memberAlignas > al) al = memberAlignas;
             long long memOff;
             if (isUnion) {
                 memOff = 0;
@@ -984,6 +1132,110 @@ bool ConstExprEvaluator::dependsOnUnresolvedSizeof(const ExprPtr &e) {
         default:
             return false;
     }
+}
+
+} // namespace wvmcc::parser
+
+namespace wvmcc::parser {
+
+std::optional<ConstExprEvaluator::VMLayer>
+ConstExprEvaluator::findVariablyModifiedLayer(const DeclaratorPtr &d, bool isParam) {
+    // Collect the chain outer->inner and put a plain declarator's stacked
+    // array suffixes into derivation order, as Semantic's type builder does
+    // (reverseTopArrayRun there): afterwards the first Pointer/Array/Function
+    // layer in `layers` is the outermost derivation of the declared type.
+    std::vector<DeclaratorPtr> layers;
+    for (auto cur = d; cur; cur = cur->inner.has_value() ? *cur->inner : nullptr) layers.push_back(cur);
+    size_t e = 0;
+    while (e < layers.size() && layers[e] && layers[e]->kind == Declarator::Kind::Array) ++e;
+    std::reverse(layers.begin(), layers.begin() + e);
+
+    bool sawDerived = false;
+    for (const auto &l : layers) {
+        if (!l) continue;
+        if (l->kind != Declarator::Kind::Pointer && l->kind != Declarator::Kind::Array
+            && l->kind != Declarator::Kind::Function) continue;
+        bool outermost = !sawDerived;
+        sawDerived = true;
+        if (l->kind == Declarator::Kind::Array) {
+            if (isParam && outermost) continue;   // adjusted away (D2)
+            bool vm = l->array.isStar
+                || (l->array.size.has_value() && *l->array.size
+                    && !isIntegerConstantExpr(*l->array.size));
+            if (vm) return VMLayer{l, isParam};
+        }
+    }
+    return std::nullopt;
+}
+
+DeclaratorPtr ConstExprEvaluator::findStarLayer(const DeclaratorPtr &d) {
+    for (auto cur = d; cur; cur = cur->inner.has_value() ? *cur->inner : nullptr)
+        if (cur->kind == Declarator::Kind::Array && cur->array.isStar) return cur;
+    return nullptr;
+}
+
+bool ConstExprEvaluator::isBlockScopeVLA(const DeclaratorPtr &d) {
+    // Layers in derivation order, as in findVariablyModifiedLayer.
+    std::vector<DeclaratorPtr> layers;
+    for (auto cur = d; cur; cur = cur->inner.has_value() ? *cur->inner : nullptr) layers.push_back(cur);
+    size_t e = 0;
+    while (e < layers.size() && layers[e] && layers[e]->kind == Declarator::Kind::Array) ++e;
+    std::reverse(layers.begin(), layers.begin() + e);
+
+    bool sawDerived = false;
+    bool inArrayRun = true;   // still in the leading run of array layers
+    bool anyVm = false;
+    for (const auto &l : layers) {
+        if (!l) continue;
+        if (l->kind != Declarator::Kind::Pointer && l->kind != Declarator::Kind::Array
+            && l->kind != Declarator::Kind::Function) continue;
+        const bool outermost = !sawDerived;
+        sawDerived = true;
+        if (l->kind == Declarator::Kind::Array) {
+            if (l->array.isStar) return false;
+            const bool vm = l->array.size.has_value() && *l->array.size
+                && !isIntegerConstantExpr(*l->array.size);
+            // A variable bound below the leading run (`int (*a[n])[m]`) is
+            // pointed to, not part of the array's size.
+            if (vm && inArrayRun) anyVm = true;
+        } else {
+            if (outermost) return false;
+            inArrayRun = false;
+        }
+    }
+    return anyVm;
+}
+
+static TypeNodePtr stripQualifiedLayers(TypeNodePtr t) {
+    while (t && t->kind == TypeNode::Kind::Qualified) t = t->pointee;
+    return t;
+}
+
+bool ConstExprEvaluator::hasVariableBound(const TypeNodePtr &t) {
+    return t && t->kind == TypeNode::Kind::Array
+        && t->sizeExpr.has_value() && *t->sizeExpr
+        && !isIntegerConstantExpr(*t->sizeExpr);
+}
+
+bool ConstExprEvaluator::isVlaType(const TypeNodePtr &t0) {
+    auto t = stripQualifiedLayers(t0);
+    return t && t->kind == TypeNode::Kind::Array
+        && (hasVariableBound(t) || isVlaType(t->element));
+}
+
+bool ConstExprEvaluator::isVmType(const TypeNodePtr &t0) {
+    auto t = stripQualifiedLayers(t0);
+    if (!t) return false;
+    if (t->kind == TypeNode::Kind::Array) return hasVariableBound(t) || isVmType(t->element);
+    if (t->kind == TypeNode::Kind::Pointer) return isVmType(t->pointee);
+    return false;
+}
+
+bool ConstExprEvaluator::isBlockScopeVLATypeName(const std::vector<ExprPtr> &dims, const DeclaratorPtr &absDecl) {
+    if (absDecl || dims.empty()) return false;
+    for (const auto &dim : dims)
+        if (dim && !isIntegerConstantExpr(dim)) return true;
+    return false;
 }
 
 } // namespace wvmcc::parser

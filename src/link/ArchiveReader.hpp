@@ -44,6 +44,27 @@ public:
     // `reloc.FUNCPTR` custom section. Empty if the member carries none.
     const std::vector<DataPtrSite>& memberFuncPtrRelocs(size_t i);
 
+    // #152: names member `i` lists in its `wvmcc.link-only-exports` custom
+    // section — exports that exist only for symbol resolution. Empty if absent.
+    const std::vector<std::string>& memberLinkOnlyExports(size_t i);
+
+    // #164: address constants baked into member `i`'s data segments, from its
+    // `reloc.DATAPTR` (data addresses) or, with `funcPtr`, `reloc.DATAFP`
+    // (funcref-table slots) custom section. Empty if the member carries none.
+    const std::vector<DataSegPtrSite>& memberDataSegRelocs(size_t i, bool funcPtr);
+
+    // #169: member `i`'s `wvmcc.data-align` value; 8 when the section is absent.
+    uint64_t memberDataAlign(size_t i);
+
+    // #220: member `i`'s reloc.DATASYM sites. False (error() set) when the
+    // section has an unknown version or is malformed.
+    bool memberDataSymRelocs(size_t i, std::vector<DataSegSymSite>& out);
+
+    // wvmcc#344: member `i`'s `wvmcc.frames` entries; empty when the section
+    // is absent. False (error() set) when it has an unknown version or is
+    // malformed.
+    bool memberFrames(size_t i, std::vector<FrameRecord>& out);
+
 private:
     // Parse a `reloc.*` custom section ("reloc.CODE" or "reloc.FUNCPTR") of
     // member `i` into `cache`, returning the (funcIdx, instrIdx) sites.
@@ -58,6 +79,10 @@ private:
     std::vector<std::optional<WasmVM::WasmModule>> cache_;
     std::vector<std::optional<std::vector<DataPtrSite>>> relocCache_;
     std::vector<std::optional<std::vector<DataPtrSite>>> funcPtrRelocCache_;
+    std::vector<std::optional<std::vector<std::string>>> linkOnlyExportsCache_;
+    std::vector<std::optional<std::vector<DataSegPtrSite>>> dataSegDataRelocCache_;
+    std::vector<std::optional<std::vector<DataSegPtrSite>>> dataSegFuncPtrRelocCache_;
+    std::vector<std::optional<uint64_t>> dataAlignCache_;
     bool ok_ = false;
     std::string err_;
 };

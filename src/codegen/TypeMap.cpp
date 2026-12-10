@@ -6,6 +6,21 @@
 
 namespace wvmcc::codegen {
 
+void TypeMap::setSemantic(const wvmcc::parser::Semantic* s) {
+    semantic_ = s;
+    // #301: a member declared with a typedef-name has the size and alignment
+    // of the type the typedef-name denotes.
+    layoutEngine_.setTypedefSizer([this](const wvmcc::parser::DeclarationSpecifiers& specs,
+                                         size_t& size, size_t& align) {
+        if (!semantic_) return false;
+        auto t = semantic_->canonicalTypeRepr(specs, nullptr);
+        if (!t || (t->kind == wvmcc::parser::TypeNode::Kind::Builtin && t->simple.empty())) return false;
+        size = byteSize(t);
+        align = byteAlignment(t);
+        return true;
+    });
+}
+
 WasmVM::ValueType TypeMap::toWasmType(const wvmcc::parser::TypeNodePtr& type) const {
     if (!type) {
         return WasmVM::ValueType::i32; // Default fallback
@@ -116,6 +131,10 @@ size_t TypeMap::byteSize(const wvmcc::parser::TypeNodePtr& type) const {
                 if (v.has_value() && *v > 0) {
                     return elemSize * (size_t)*v;
                 }
+                // #295: a VLA's size is not a constant (FunctionCodegen::emitTypeSize).
+                if (*type->sizeExpr && !vlaSizeQuery_
+                    && !wvmcc::parser::ConstExprEvaluator::isIntegerConstantExpr(*type->sizeExpr))
+                    vlaSizeQuery_ = type->sizeExpr->get();
             }
             return elemSize;
         }
@@ -255,7 +274,7 @@ WasmVM::WasmInstr TypeMap::makeLoad(const wvmcc::parser::TypeNodePtr& type, uint
     auto wasmType = toWasmType(type);
 
     // Alignment field is log2 of byte alignment per Wasm spec.
-    switch (wasmType) {
+    switch (wasmType.kind) {
         case WasmVM::ValueType::i32: {
             // Narrow integers must load with explicit width + extension so we
             // touch only their own bytes (a plain I32_load would read 4 bytes,
@@ -286,7 +305,7 @@ WasmVM::WasmInstr TypeMap::makeLoad(const wvmcc::parser::TypeNodePtr& type, uint
 WasmVM::WasmInstr TypeMap::makeStore(const wvmcc::parser::TypeNodePtr& type, uint8_t memidx) const {
     auto wasmType = toWasmType(type);
 
-    switch (wasmType) {
+    switch (wasmType.kind) {
         case WasmVM::ValueType::i32: {
             // Narrow integers store only their own width (truncating the i32
             // value); signedness is irrelevant on store. char→8, short→16.
@@ -429,17 +448,77 @@ wvmcc::parser::TypeNodePtr TypeMap::getFieldType(const wvmcc::parser::TypeNodePt
     return nullptr;
 }
 
-std::vector<std::string> TypeMap::getOrderedFieldNames(const wvmcc::parser::TypeNodePtr& type) const {
-    std::vector<std::string> names;
-    if (!type || !type->su) return names;
+// A named member reached from `type`, possibly through anonymous members,
+// used to place an anonymous member: its offset is that member's offset in
+// `type` minus its offset inside the anonymous member.
+static std::string firstNamedLeaf(const wvmcc::parser::StructOrUnionSpecifier& su) {
+    for (const auto& member : su.members) {
+        for (const auto& sd : member.declarators) {
+            auto n = sd.declarator ? declaratorName(sd.declarator) : std::string();
+            if (!n.empty()) return n;
+        }
+        if (member.declarators.empty())
+            for (const auto& ts : member.specifiers.typeSpecifiers)
+                if (ts.kind == wvmcc::parser::DeclarationSpecifiers::TypeSpecifier::Kind::StructOrUnion
+                    && ts.su && !ts.su->name.has_value()) {
+                    auto n = firstNamedLeaf(*ts.su);
+                    if (!n.empty()) return n;
+                }
+    }
+    return std::string();
+}
+
+std::vector<TypeMap::MemberSlot> TypeMap::getMemberSlots(const wvmcc::parser::TypeNodePtr& type) const {
+    std::vector<MemberSlot> slots;
+    if (!type || !type->su) return slots;
     for (const auto& member : type->su->members) {
+        if (member.declarators.empty()) {
+            for (const auto& ts : member.specifiers.typeSpecifiers) {
+                if (ts.kind != wvmcc::parser::DeclarationSpecifiers::TypeSpecifier::Kind::StructOrUnion
+                    || !ts.su || ts.su->name.has_value())
+                    continue;
+                auto anonType = wvmcc::parser::make_ast<wvmcc::parser::TypeNode>();
+                anonType->kind = (ts.su->kind == wvmcc::parser::StructOrUnionSpecifier::Kind::Struct)
+                                 ? wvmcc::parser::TypeNode::Kind::Struct
+                                 : wvmcc::parser::TypeNode::Kind::Union;
+                anonType->su = ts.su;
+                const std::string leaf = firstNamedLeaf(*ts.su);
+                if (leaf.empty()) continue;
+                MemberSlot slot;
+                slot.type = anonType;
+                slot.offset = getFieldOffset(type, leaf) - getFieldOffset(anonType, leaf);
+                slots.push_back(std::move(slot));
+            }
+            continue;
+        }
         for (const auto& sd : member.declarators) {
             if (!sd.declarator) continue;
             auto n = declaratorName(sd.declarator);
-            if (!n.empty()) names.push_back(n);
+            if (n.empty()) continue;
+            slots.push_back({n, getFieldType(type, n), getFieldOffset(type, n),
+                             getFieldBitInfo(type, n)});
         }
     }
-    return names;
+    return slots;
+}
+
+std::vector<size_t> TypeMap::findMemberPath(const wvmcc::parser::TypeNodePtr& type,
+                                            const std::string& name) const {
+    const auto slots = getMemberSlots(type);
+    // An anonymous member named by position, as normalizeBraceElision writes it.
+    if (auto position = wvmcc::parser::anonymousMemberDesignatorPosition(name))
+        return (*position < slots.size() && slots[*position].name.empty())
+                   ? std::vector<size_t>{*position} : std::vector<size_t>{};
+    for (size_t i = 0; i < slots.size(); ++i)
+        if (!slots[i].name.empty() && slots[i].name == name) return {i};
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!slots[i].name.empty()) continue;
+        auto inner = findMemberPath(slots[i].type, name);
+        if (inner.empty()) continue;
+        inner.insert(inner.begin(), i);
+        return inner;
+    }
+    return {};
 }
 
 WasmVM::ValueType TypeMap::getBaseType(const wvmcc::parser::TypeNodePtr& type) const {
@@ -474,54 +553,6 @@ WasmVM::ValueType TypeMap::getBaseType(const wvmcc::parser::TypeNodePtr& type) c
             return WasmVM::ValueType::i32;
         default:
             return WasmVM::ValueType::i32;
-    }
-}
-
-size_t TypeMap::getSimpleTypeSize(const wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier& simpleType) const {
-    switch (simpleType) {
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Void:
-            return 0;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Bool:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Char:
-            return 1;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Short:
-            return 2;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Int:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Signed:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Unsigned:
-            return 4;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Long:
-            return 8;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Float:
-            return 4;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Double:
-            return 8;
-        default:
-            return 4;
-    }
-}
-
-size_t TypeMap::getSimpleTypeAlignment(const wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier& simpleType) const {
-    switch (simpleType) {
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Void:
-            return 1;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Bool:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Char:
-            return 1;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Short:
-            return 2;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Int:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Signed:
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Unsigned:
-            return 4;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Long:
-            return 8;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Float:
-            return 4;
-        case wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier::Double:
-            return 8;
-        default:
-            return 4;
     }
 }
 

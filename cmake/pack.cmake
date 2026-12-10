@@ -36,7 +36,9 @@ endif()
 
 # Debian
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Luis Hsu")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "wasmvm")
+# wvmcc links WasmVM v1.7+ (the name section and the wasm optimizer need it) and its output is
+# run by the same version's interpreter.
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "wasmvm (>= 1.7)")
 set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 

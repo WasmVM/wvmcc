@@ -21,7 +21,7 @@ int main() {
     WasmVM::WasmModule m;
     WasmVM::FuncType ft;
     ft.results.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft);
+    m.types.push_back(WasmVM::SubType(ft));
 
     WasmVM::WasmFunc fn;
     fn.typeidx = 0;
@@ -62,7 +62,7 @@ int main() {
         EXPECT(joined.find("phase: reloc-apply")    != std::string::npos, "logs reloc-apply phase");
         EXPECT(joined.find("phase: crt0-synth")     != std::string::npos, "logs crt0-synth phase");
         EXPECT(joined.find("phase: import-resol")   != std::string::npos, "logs import-resolution phase");
-        EXPECT(joined.find("phase: dce")            != std::string::npos, "logs dce phase");
+        EXPECT(joined.find("phase: optimize")       != std::string::npos, "logs optimize phase");
         EXPECT(joined.find("phase: diagnostics")    != std::string::npos, "logs diagnostics phase");
     }
 

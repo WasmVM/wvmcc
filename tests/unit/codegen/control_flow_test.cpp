@@ -80,7 +80,9 @@ static StmtPtr makeCompound(std::vector<StmtPtr> stmts) {
 // ---------------------------------------------------------------------------
 
 // do { 1; } while (1);
-//   →  Block, Loop, I32_const{1}, Drop, I32_const{1}, Br_if{0}, End, End
+//   →  Block, Loop, Block, I32_const{1}, Drop, End, I32_const{1}, Br_if{0},
+//      End, End
+// The inner Block is the `continue` target, the end of the body (#201).
 static int test_do_while_basic() {
     TypeMap tm; SymbolTable st;
     FunctionCodegen cg(tm, st);
@@ -93,16 +95,18 @@ static int test_do_while_basic() {
     cg.emitStmt(dw);
     const auto& I = cg.getInstructions();
 
-    if (I.size() != 8) { std::cerr << "do_while_basic size " << I.size() << "\n"; return 1; }
+    if (I.size() != 10) { std::cerr << "do_while_basic size " << I.size() << "\n"; return 1; }
     if (!is(I[0], WasmVM::Opcode::Block)) return 2;
     if (!is(I[1], WasmVM::Opcode::Loop)) return 3;
-    if (!asI32Const(I[2])) return 4;
-    if (!is(I[3], WasmVM::Opcode::Drop)) return 5;
-    if (!asI32Const(I[4])) return 6;
-    auto brif = asOneIdx(I[5], WasmVM::Opcode::Br_if);
+    if (!is(I[2], WasmVM::Opcode::Block)) return 10;
+    if (!asI32Const(I[3])) return 4;
+    if (!is(I[4], WasmVM::Opcode::Drop)) return 5;
+    if (!is(I[5], WasmVM::Opcode::End)) return 11;
+    if (!asI32Const(I[6])) return 6;
+    auto brif = asOneIdx(I[7], WasmVM::Opcode::Br_if);
     if (!brif || brif->index != 0) return 7;
-    if (!is(I[6], WasmVM::Opcode::End)) return 8;
-    if (!is(I[7], WasmVM::Opcode::End)) return 9;
+    if (!is(I[8], WasmVM::Opcode::End)) return 8;
+    if (!is(I[9], WasmVM::Opcode::End)) return 9;
     return 0;
 }
 

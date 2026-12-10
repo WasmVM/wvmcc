@@ -3,6 +3,8 @@
 #include "../../../src/codegen/TypeMap.hpp"
 #include "../../../src/codegen/SymbolTable.hpp"
 #include "../../../src/codegen/GlobalDataAllocator.hpp"
+#include "../../../src/codegen/ModuleCodegen.hpp"
+#include "../../../src/parser/Semantic.hpp"
 #include "../../../src/parser/AST.hpp"
 #include "instr_check.hpp"
 
@@ -413,7 +415,12 @@ static int test_addressof_memory_local() {
 static int test_deref_pointer() {
     TypeMap typeMap;
     SymbolTable symbolTable;
-    FunctionCodegen codegen(typeMap, symbolTable);
+    // A tagged load interns its block type into the module's type section, so
+    // this one needs a module to emit into. An empty translation unit is enough.
+    auto tu = make_ast<TranslationUnit>();
+    Semantic sem(tu);
+    ModuleCodegen moduleCg(sem);
+    FunctionCodegen codegen(typeMap, symbolTable, nullptr, &moduleCg);
 
     symbolTable.pushScope();
     ScalarLocal sl;
@@ -439,9 +446,9 @@ static int test_deref_pointer() {
     // top nibble of the i64 address. The load dispatches on that tag —
     //   local.get{p}; local.tee{t}; i64.const 60; i64.shr_u; i32.wrap_i64;
     //   i32.const 1; i32.eq;
-    //   if   local.get{t}; i64.const <mask>; i64.and; i32.load mem1; local.set
-    //   else local.get{t}; i64.const <mask>; i64.and; i32.load mem0; local.set
-    //   end  local.get{result}
+    //   if (result i32)  local.get{t}; i64.const <mask>; i64.and; i32.load mem1
+    //   else             local.get{t}; i64.const <mask>; i64.and; i32.load mem0
+    //   end
     // Rather than pin every index, assert the structural invariants of the
     // dispatch: it starts at the pointer local, branches on the tag, and both
     // arms perform an i32.load (one per memory).

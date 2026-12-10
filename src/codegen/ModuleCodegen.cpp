@@ -1,10 +1,14 @@
 #include <cstdint>
 #include "ModuleCodegen.hpp"
+#include "../WasmTypes.hpp"
 #include "FunctionCodegen.hpp"
 #include "StartWrapper.hpp"
 #include "../parser/ConstExprEval.hpp"
+#include "../parser/ASTVisitor.hpp"
 #include <stdexcept>
 #include <cstring>
+#include <cmath>
+#include <algorithm>
 
 namespace wvmcc::codegen {
 
@@ -15,14 +19,51 @@ ModuleCodegen::ModuleCodegen(const wvmcc::parser::Semantic& semantic)
     typeMap_.setSemantic(&semantic_);
 }
 
+void ModuleCodegen::drainPendingAddrSites(size_t dataIdx,
+                                          const std::vector<PendingAddrSite>& sites) {
+    for (const auto& s : sites) {
+        if (!s.sym.empty())  dataSegSymRelocs_.push_back({dataIdx, s.byteOffset, s.sym});
+        else if (s.isFuncPtr) dataSegFuncPtrRelocs_.push_back({dataIdx, s.byteOffset});
+        else                 dataSegDataRelocs_.push_back({dataIdx, s.byteOffset});
+    }
+}
+
+void ModuleCodegen::replaceRelocations(std::vector<Relocation> code,
+                                       std::vector<FuncPtrReloc> funcPtrs,
+                                       std::vector<DataSegReloc> dataSegData,
+                                       std::vector<DataSegReloc> dataSegFuncPtrs,
+                                       std::vector<DataSegSymReloc> dataSegSyms) {
+    relocations_ = std::move(code);
+    funcPtrRelocs_ = std::move(funcPtrs);
+    dataSegDataRelocs_ = std::move(dataSegData);
+    dataSegFuncPtrRelocs_ = std::move(dataSegFuncPtrs);
+    dataSegSymRelocs_ = std::move(dataSegSyms);
+}
+
+void ModuleCodegen::remapCodeFuncInfo(
+    const std::vector<std::optional<WasmVM::index_t>>& functionMap) {
+    if (functionMap.empty()) return;
+    std::unordered_map<size_t, CodeFuncInfo> remapped;
+    for (auto& [index, info] : codeFuncInfo_) {
+        if (index < functionMap.size() && functionMap[index]) {
+            remapped.emplace(*functionMap[index], std::move(info));
+        }
+    }
+    codeFuncInfo_ = std::move(remapped);
+}
+
 WasmVM::WasmModule ModuleCodegen::generate(const wvmcc::parser::TranslationUnitPtr& tu) {
     module_ = WasmVM::WasmModule{};
     nextFuncIndex_ = 0;
+    localNames_.clear();          // #339
+    guardGlobalNames_.clear();
+    dataNames_.clear();
     funcTypeIdx_.clear();
     funcTableSlots_.clear();
     funcPtrRelocs_.clear();
     dataSegDataRelocs_.clear();
     dataSegFuncPtrRelocs_.clear();
+    dataSegSymRelocs_.clear();
     pendingAddrSites_.clear();
     hasMain_ = false;
     mainHasArgv_ = false;
@@ -47,6 +88,11 @@ WasmVM::WasmModule ModuleCodegen::generate(const wvmcc::parser::TranslationUnitP
 
     symbolTable_.pushScope();
     firstPass(tu);
+    scanMemoryBuiltins(tu);
+    // #333: a wvmcc_memspace(N) claim declares memory N for this TU, as a
+    // __builtin_wvmcc_memory_grow(N, ...) call does (mem[1] always exists).
+    for (uint8_t n : tu->memspaceClaims)
+        if (n >= 2) ensureMemory(n);
     // All global imports are now known — materialize exported data-address
     // globals so they occupy the first defined-global slots (before any guard
     // globals allocated during secondPass).
@@ -55,6 +101,20 @@ WasmVM::WasmModule ModuleCodegen::generate(const wvmcc::parser::TranslationUnitP
     // placements discovered during firstPass (crt0 makes them local memories).
     materializeMemoryImports();
     secondPass(tu);
+    if (compileMode_ == CompileMode::Freestanding) {
+        // #300: the helper's reserved index is the next defined function.
+        WasmVM::index_t funcImports = 0;
+        for (const auto& imp : module_.imports)
+            if (std::holds_alternative<WasmVM::index_t>(imp.desc)) ++funcImports;
+        if ((WasmVM::index_t)stackGrowFuncIdx_ == funcImports + module_.funcs.size()) {
+            module_.funcs.push_back(startwrapper::makeStackGrowFunc(module_, 1));
+        } else {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "internal error: the shadow-stack grow helper's function index is not the next one";
+            diagnostics_.push_back(std::move(d));
+        }
+    }
     // #79: now that every function-pointer value has interned its table slot,
     // emit the funcref table + element segment that call_indirect dispatches
     // through (the linker merges per-TU tables when combining objects).
@@ -63,6 +123,7 @@ WasmVM::WasmModule ModuleCodegen::generate(const wvmcc::parser::TranslationUnitP
 
     if (compileMode_ == CompileMode::Freestanding) {
         finalizeFreestandingHeapBase();
+        applyMemoryMaxPages();
     } else {
         emitLinkableDataTopMarker();
     }
@@ -71,13 +132,89 @@ WasmVM::WasmModule ModuleCodegen::generate(const wvmcc::parser::TranslationUnitP
         emitStartWrapper();
     }
 
+    fillNames();
     return module_;
 }
 
-std::optional<size_t> ModuleCodegen::getFuncTableSlot(const std::string& name) const {
-    auto it = funcTableSlots_.find(name);
-    if (it == funcTableSlots_.end()) return std::nullopt;
-    return it->second;
+// #339: the name section. Each name is one wvmcc already uses for the thing
+// (decided 2026-11-21): an import's or export's name, a C identifier, a data
+// symbol's name, or `$fp` for the frame pointer. Types, labels, fields, type
+// and tag parameters, the funcref table and the element segment get none, and
+// neither do the compiler's other locals. A -c object has no module name; the
+// driver sets it for a linked module.
+void ModuleCodegen::fillNames() {
+    WasmVM::WasmNames& names = module_.names;
+    names = WasmVM::WasmNames{};
+
+    WasmVM::index_t funcImports = 0, globalImports = 0, memImports = 0, tagImports = 0;
+    for (const auto& imp : module_.imports) {
+        if (std::holds_alternative<WasmVM::index_t>(imp.desc)) {
+            names.funcs[funcImports++] = imp.name;
+        } else if (std::holds_alternative<WasmVM::GlobalType>(imp.desc)) {
+            names.globals[globalImports++] = imp.name;
+        } else if (std::holds_alternative<WasmVM::MemType>(imp.desc)) {
+            names.mems[memImports++] = imp.name;
+        } else if (std::holds_alternative<WasmVM::TagType>(imp.desc)) {
+            names.tags[tagImports++] = imp.name;
+        }
+    }
+
+    // Exports name what codegen synthesized itself (the start wrapper, the
+    // address-globals, a defined longjmp tag); the first export of an item wins.
+    auto exportName = [&](WasmVM::WasmExport::DescType kind, WasmVM::index_t index)
+        -> const std::string* {
+        for (const auto& ex : module_.exports)
+            if (ex.desc == kind && ex.index == index) return &ex.name;
+        return nullptr;
+    };
+
+    for (size_t i = 0; i < module_.funcs.size(); ++i) {
+        const WasmVM::index_t idx = funcImports + (WasmVM::index_t)i;
+        if (auto it = codeFuncInfo_.find(i); it != codeFuncInfo_.end() && !it->second.name.empty()) {
+            names.funcs[idx] = it->second.name;
+        } else if (const std::string* n = exportName(WasmVM::WasmExport::DescType::func, idx)) {
+            names.funcs[idx] = *n;
+        } else if (stackGrowFuncIdx_ >= 0 && idx == (WasmVM::index_t)stackGrowFuncIdx_) {
+            names.funcs[idx] = startwrapper::kStackGrowName;
+        }
+        if (auto it = localNames_.find((WasmVM::index_t)i); it != localNames_.end() && !it->second.empty()) {
+            names.locals[idx] = it->second;
+        }
+    }
+
+    for (size_t i = 0; i < module_.globals.size(); ++i) {
+        const WasmVM::index_t idx = globalImports + (WasmVM::index_t)i;
+        if (auto it = guardGlobalNames_.find(idx); it != guardGlobalNames_.end()) {
+            names.globals[idx] = it->second;
+        } else if (const std::string* n = exportName(WasmVM::WasmExport::DescType::global, idx)) {
+            names.globals[idx] = *n;
+        } else if (compileMode_ == CompileMode::Freestanding && (int)idx == stackPtrGlobalIdx_) {
+            names.globals[idx] = "__stack_pointer";
+        } else if (compileMode_ == CompileMode::Freestanding && (int)idx == heapBaseGlobalIdx_) {
+            names.globals[idx] = "__heap_base";
+        }
+    }
+
+    // Defined memories (freestanding): named like the imports a linkable
+    // object declares for them, `env.__linear_memory` / `env.__stack_memory` /
+    // `env.__memory_N`.
+    for (size_t i = 0; i < module_.mems.size(); ++i) {
+        const WasmVM::index_t idx = memImports + (WasmVM::index_t)i;
+        names.mems[idx] = idx == 0 ? "__linear_memory"
+                        : idx == 1 ? "__stack_memory"
+                        : "__memory_" + std::to_string(idx);
+    }
+
+    for (size_t i = 0; i < module_.tags.size(); ++i) {
+        const WasmVM::index_t idx = tagImports + (WasmVM::index_t)i;
+        if (const std::string* n = exportName(WasmVM::WasmExport::DescType::tag, idx)) {
+            names.tags[idx] = *n;
+        }
+    }
+
+    for (const auto& [idx, name] : dataNames_) {
+        if (idx < module_.datas.size() && !name.empty()) names.datas[idx] = name;
+    }
 }
 
 size_t ModuleCodegen::internFuncTableSlot(const std::string& name) {
@@ -119,16 +256,19 @@ void ModuleCodegen::materializeExportedDataGlobals() {
         ex.desc = WasmVM::WasmExport::DescType::global;
         ex.index = gidx;
         module_.exports.push_back(ex);
+        linkOnlyExports_.push_back(name);
     }
 }
 
-WasmVM::index_t ModuleCodegen::allocateGuardGlobal() {
+WasmVM::index_t ModuleCodegen::allocateGuardGlobal(const std::string& name) {
     WasmVM::WasmGlobal g;
     g.type = WasmVM::GlobalType{WasmVM::GlobalType::variable, WasmVM::ValueType::i32};
     g.init = WasmVM::Instr::I32_const{0};
     module_.globals.push_back(g);
     // Defined globals are indexed after all imported globals.
-    return importedGlobalCount() + (WasmVM::index_t)(module_.globals.size() - 1);
+    const WasmVM::index_t idx = importedGlobalCount() + (WasmVM::index_t)(module_.globals.size() - 1);
+    guardGlobalNames_[idx] = name;   // #339
+    return idx;
 }
 
 size_t ModuleCodegen::allocateStaticStorage(size_t size, size_t align) {
@@ -156,19 +296,11 @@ void ModuleCodegen::finalizeFreestandingHeapBase() {
         if ((uint64_t)module_.mems[0].min < pages)
             module_.mems[0].min = (decltype(module_.mems[0].min))pages;
     }
-    // #98: size mem[1] (shadow stack) to the largest single frame plus reserve,
-    // and initialize __stack_pointer to its top (the stack grows downward).
-    // The legacy fixed 1-page stack traps for any frame > 64 KiB.
-    uint64_t stackTop = sw::shadowStackSize((uint64_t)maxFrameSize_);
-    if (module_.mems.size() > 1) {
-        uint64_t pages = stackTop / sw::kWasmPageSize;
-        if ((uint64_t)module_.mems[1].min < pages)
-            module_.mems[1].min = (decltype(module_.mems[1].min))pages;
-    }
+    // #300: mem[1] (the shadow stack) starts at one page and grows on demand;
+    // __stack_pointer starts at 0 and the stack grows upward.
     if (stackPtrGlobalIdx_ >= 0
         && stackPtrGlobalIdx_ < (int)module_.globals.size()) {
-        module_.globals[stackPtrGlobalIdx_].init =
-            WasmVM::Instr::I64_const{(WasmVM::i64_t)stackTop};
+        module_.globals[stackPtrGlobalIdx_].init = WasmVM::Instr::I64_const{0};
     }
 }
 
@@ -196,7 +328,8 @@ void ModuleCodegen::emitLinkableDataTopMarker() {
 
 bool ModuleCodegen::emitStaticInitSegment(size_t addr, size_t size, uint8_t memidx,
                                           const wvmcc::parser::TypeNodePtr& type,
-                                          const wvmcc::parser::InitializerPtr& init) {
+                                          const wvmcc::parser::InitializerPtr& init,
+                                          const std::string& name) {
     // Mirrors the file-scope object path (registerGlobalVar): encode the
     // constant initializer into bytes and emit an active data segment. C
     // requires static-storage-duration initializers to be constant (6.7.9p4),
@@ -205,10 +338,17 @@ bool ModuleCodegen::emitStaticInitSegment(size_t addr, size_t size, uint8_t memi
     if (!init) return false;
     std::vector<std::byte> bytes(size, std::byte{0});
     pendingAddrSites_.clear();
-    if (!encodeConstInit(type, init, 0, bytes)) { pendingAddrSites_.clear(); return false; }
+    if (!encodeConstInit(type, init, 0, bytes)) {
+        // #171: the caller falls back to run-time initialization, as for any
+        // initializer this encoder does not take, so the refusal is not an error.
+        pendingAddrSites_.clear(); return false;
+    }
     // All-zero: linear memory starts zeroed, so no segment is needed.
     bool allZero = true;
     for (auto b : bytes) if (b != std::byte{0}) { allZero = false; break; }
+    // #220: a site the linker fills in needs its segment even when the
+    // addend (all the bytes hold so far) is zero.
+    for (const auto& ps : pendingAddrSites_) if (!ps.sym.empty()) allZero = false;
     if (allZero) { pendingAddrSites_.clear(); return true; }
 
     WasmVM::WasmData seg;
@@ -218,10 +358,8 @@ bool ModuleCodegen::emitStaticInitSegment(size_t addr, size_t size, uint8_t memi
     seg.init = std::move(bytes);
     size_t dataIdx = module_.datas.size();
     module_.datas.push_back(std::move(seg));
-    for (const auto& [boff, isFunc] : pendingAddrSites_) {
-        if (isFunc) dataSegFuncPtrRelocs_.push_back({dataIdx, boff});
-        else        dataSegDataRelocs_.push_back({dataIdx, boff});
-    }
+    dataNames_[(WasmVM::index_t)dataIdx] = name;   // #339
+    drainPendingAddrSites(dataIdx, pendingAddrSites_);
     pendingAddrSites_.clear();
     return true;
 }
@@ -296,6 +434,45 @@ void ModuleCodegen::materializeMemoryImports() {
     }
 }
 
+void ModuleCodegen::scanMemoryBuiltins(const wvmcc::parser::TranslationUnitPtr& tu) {
+    struct Scan : wvmcc::parser::ASTVisitor {
+        ModuleCodegen& cg;
+        explicit Scan(ModuleCodegen& c) : cg(c) {}
+        void onCall(const std::shared_ptr<wvmcc::parser::CallExpr>& call) override {
+            if (!call || !call->callee || call->args.empty()
+                || call->callee->kind != wvmcc::parser::Expr::Kind::Ident) return;
+            const auto& id = static_cast<const wvmcc::parser::IdentifierExpr&>(*call->callee);
+            if (!FunctionCodegen::isMemoryBuiltin(id.name)) return;
+            auto n = call->memoryIndex;   // #322: as Semantic computed it
+            if (n && *n >= 2 && *n <= 14) cg.ensureMemory((uint8_t)*n);
+        }
+    } scan(*this);
+    scan.traverseTranslationUnit(tu);
+}
+
+void ModuleCodegen::applyMemoryMaxPages() {
+    for (const auto& [idx, maxPages] : memoryMaxPages_) {
+        auto fail = [&](const std::string& msg) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "--max-memory=" + std::to_string(idx) + ":"
+                      + std::to_string(maxPages) + ": " + msg;
+            diagnostics_.push_back(std::move(d));
+        };
+        if (idx >= module_.mems.size()) {
+            fail("this module has no memory " + std::to_string(idx));
+            continue;
+        }
+        auto& mem = module_.mems[idx];
+        if ((uint64_t)mem.min > maxPages) {
+            fail("memory " + std::to_string(idx) + " already needs "
+                 + std::to_string((uint64_t)mem.min) + " pages at start-up");
+            continue;
+        }
+        mem.max = (decltype(mem.min))maxPages;
+    }
+}
+
 void ModuleCodegen::setupGlobals() {
     WasmVM::GlobalType spType{WasmVM::GlobalType::variable, WasmVM::ValueType::i64};
     WasmVM::GlobalType heapBaseType{WasmVM::GlobalType::constant, WasmVM::ValueType::i64};
@@ -344,12 +521,46 @@ void ModuleCodegen::setupGlobals() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-WasmVM::index_t ModuleCodegen::internFuncType(const WasmVM::FuncType& ft) {
-    for (WasmVM::index_t i = 0; i < (WasmVM::index_t)module_.types.size(); ++i) {
-        if (module_.types[i] == ft) return i;
+// #133: the tag longjmp travels on. Payload (i64 jmp_buf address, i32 value);
+// the tag's type is that as a function type, the way Wasm spells a tag.
+WasmVM::index_t ModuleCodegen::ensureLongjmpTag(bool defining) {
+    if (longjmpTagIdx_ >= 0) return (WasmVM::index_t)longjmpTagIdx_;
+
+    WasmVM::FuncType ft;
+    ft.params.push_back(WasmVM::ValueType::i64); // jmp_buf address
+    ft.params.push_back(WasmVM::ValueType::i32); // value
+    WasmVM::index_t typeidx = internFuncType(ft);
+
+    // Imported tags occupy the low slots of the tag index space, so a module
+    // that imports one has no defined tags and vice versa — wvmcc never emits
+    // both, which keeps the index arithmetic here to nothing.
+    if (defining) {
+        module_.tags.push_back(typeidx);
+        WasmVM::WasmExport ex;
+        ex.name = kLongjmpTagName;
+        ex.desc = WasmVM::WasmExport::DescType::tag;
+        ex.index = 0;
+        module_.exports.push_back(ex);
+        linkOnlyExports_.push_back(kLongjmpTagName);
+        longjmpTagIdx_ = 0;
+        longjmpTagDefined_ = true;
+    } else {
+        WasmVM::WasmImport imp;
+        imp.module = "env";
+        imp.name = kLongjmpTagName;
+        imp.desc = WasmVM::TagType{typeidx};
+        module_.imports.push_back(imp);
+        longjmpTagIdx_ = 0;
+        longjmpTagDefined_ = false;
     }
-    module_.types.push_back(ft);
-    return (WasmVM::index_t)(module_.types.size() - 1);
+    return (WasmVM::index_t)longjmpTagIdx_;
+}
+
+WasmVM::index_t ModuleCodegen::longjmpTagForThrow() { return ensureLongjmpTag(true); }
+WasmVM::index_t ModuleCodegen::longjmpTagForCatch() { return ensureLongjmpTag(false); }
+
+WasmVM::index_t ModuleCodegen::internFuncType(const WasmVM::FuncType& ft) {
+    return wvmcc::internFuncType(module_, ft);
 }
 
 std::string ModuleCodegen::getFuncName(const wvmcc::parser::DeclaratorPtr& decl) const {
@@ -381,42 +592,19 @@ static wvmcc::parser::TypeNodePtr buildReturnTypeNode(
     const wvmcc::parser::DeclarationSpecifiers& specs,
     const wvmcc::parser::DeclaratorPtr& decl,
     const wvmcc::parser::Semantic& semantic) {
-
-    // canonicalTypeRepr resolves typedef-named base types (e.g. `ssize_t`
-    // → long → i64) so the signature matches the function body's view.
-    auto baseType = semantic.canonicalTypeRepr(specs, nullptr);
-
-    // The parser builds the declarator chain outer→inner as
-    //   [trailing-suffix(Function/Array)] → Identifier → [leading `*`s]
-    // For a function definition the outermost layer is Function and the
-    // pointer/array qualifiers that decorate the RETURN TYPE sit BELOW the
-    // Identifier (they came from the `*` prefix that the parser consumed
-    // before the identifier). Walk to the identifier, then collect
-    // everything after it.
-    std::vector<wvmcc::parser::Declarator::Kind> quals;
-    bool sawIdentifier = false;
-    for (auto cur = decl; cur;
-         cur = (cur->inner.has_value() ? *cur->inner : nullptr)) {
-        if (sawIdentifier) {
-            if (cur->kind == wvmcc::parser::Declarator::Kind::Pointer
-                || cur->kind == wvmcc::parser::Declarator::Kind::Array) {
-                quals.push_back(cur->kind);
-            }
-        }
-        if (cur->kind == wvmcc::parser::Declarator::Kind::Identifier) {
-            sawIdentifier = true;
-        }
-    }
-    // Apply qualifiers from innermost-to-outermost.
-    for (auto it = quals.rbegin(); it != quals.rend(); ++it) {
-        if (*it == wvmcc::parser::Declarator::Kind::Pointer) {
-            auto ptrNode = wvmcc::parser::make_ast<wvmcc::parser::TypeNode>();
-            ptrNode->kind = wvmcc::parser::TypeNode::Kind::Pointer;
-            ptrNode->pointee = baseType;
-            baseType = ptrNode;
-        }
-    }
-    return baseType;
+    // Semantic builds the whole declarator and hands back the Function
+    // layer's element, so the return type keeps every layer that decorates
+    // it: `int (*g(void))[3]` returns a pointer to an array, `int (*h(void))(int)`
+    // a pointer to a function. This used to re-walk the chain here and keep
+    // only the Pointer layers, so both came out as `int *`: `*g()` loaded an
+    // int where the array's address belonged, `g() + 1` advanced by 4 bytes
+    // instead of 12, and `h()(2)` had no callee type at all (#141).
+    // canonicalTypeRepr also resolves a typedef-named base type (e.g.
+    // `ssize_t` -> long -> i64) so the signature matches the body's view.
+    if (auto ret = semantic.functionReturnType(specs, decl)) return ret;
+    // Not a function declarator (a typedef'd function type that did not
+    // resolve, say): fall back to the bare specifier type.
+    return semantic.canonicalTypeRepr(specs, nullptr);
 }
 
 WasmVM::FuncType ModuleCodegen::buildFuncTypeFromDef(const wvmcc::parser::FunctionDefPtr& funcDef) const {
@@ -539,6 +727,19 @@ void ModuleCodegen::firstPass(const wvmcc::parser::TranslationUnitPtr& tu) {
             && (*d)->declarator->kind == wvmcc::parser::Declarator::Kind::Function
             && !definedInTU.count(getFuncName((*d)->declarator));
     };
+    // #300: a linkable TU that defines a function imports the shadow-stack
+    // grow helper, which the linker synthesizes; it is a function import, so
+    // it is registered with the others, before any definition.
+    if (compileMode_ == CompileMode::Linkable && !definedInTU.empty()) {
+        WasmVM::FuncType ft;
+        ft.params = {WasmVM::ValueType::i64};
+        WasmVM::WasmImport imp;
+        imp.module = "env";
+        imp.name = startwrapper::kStackGrowName;
+        imp.desc = internFuncType(ft);
+        module_.imports.push_back(imp);
+        stackGrowFuncIdx_ = (int)nextFuncIndex_++;
+    }
     // Pass 1: imported function declarations (low, contiguous indices).
     for (const auto& external : tu->externals) {
         if (!external) continue;
@@ -562,6 +763,13 @@ void ModuleCodegen::firstPass(const wvmcc::parser::TranslationUnitPtr& tu) {
     // #77: register runtime globals + file-scope variable definitions as
     // symbols so function bodies (emitted in secondPass) can resolve them.
     registerGlobalVars(tu);
+
+    // #300: a freestanding module defines the shadow-stack grow helper itself,
+    // as the function after every definition (its body is appended once
+    // secondPass has emitted theirs).
+    if (compileMode_ == CompileMode::Freestanding) {
+        stackGrowFuncIdx_ = (int)nextFuncIndex_++;
+    }
 }
 
 void ModuleCodegen::registerExternalDecl(const wvmcc::parser::ExternalDeclPtr& decl) {
@@ -592,6 +800,154 @@ static bool isNoReturn(const wvmcc::parser::DeclarationSpecifiers& specs,
     return false;
 }
 
+// One C type in the grammar of the `wvmcc.signatures` section
+// (docs/object-format.md). Only what a binding generator can act on gets its
+// own spelling; anything else is `?`, so the generator can refuse it by name
+// rather than guess.
+static std::string signatureTypeOf(const wvmcc::parser::TypeNodePtr& type, const TypeMap& typeMap,
+                                   const wvmcc::parser::Semantic& semantic);
+
+static std::string signatureOf(const wvmcc::parser::TypeNodePtr& returnType,
+                               const std::vector<wvmcc::parser::TypeNodePtr>& params,
+                               bool isVariadic, const TypeMap& typeMap,
+                               const wvmcc::parser::Semantic& semantic) {
+    std::string out = signatureTypeOf(returnType, typeMap, semantic) + "(";
+    for (size_t i = 0; i < params.size(); ++i) {
+        if (i) out += ",";
+        out += signatureTypeOf(params[i], typeMap, semantic);
+    }
+    if (isVariadic) out += params.empty() ? "..." : ",...";
+    return out + ")";
+}
+
+static const wvmcc::parser::TypeNodePtr& unqualified(const wvmcc::parser::TypeNodePtr& type) {
+    const wvmcc::parser::TypeNodePtr* t = &type;
+    while (*t && (*t)->kind == wvmcc::parser::TypeNode::Kind::Qualified && (*t)->pointee) {
+        t = &(*t)->pointee;
+    }
+    return *t;
+}
+
+// The type a node names, past qualifiers and typedef-names. The declaration's
+// own parameter and return types arrive resolved (canonicalTypeRepr), but the
+// types inside a function type -- a callback's parameters and result -- keep
+// the typedef-names as written (a Builtin with only `text`), so they are
+// resolved here, at every depth.
+static wvmcc::parser::TypeNodePtr resolvedType(const wvmcc::parser::TypeNodePtr& type,
+                                                const wvmcc::parser::Semantic& semantic) {
+    wvmcc::parser::TypeNodePtr t = unqualified(type);
+    while (t && t->kind == wvmcc::parser::TypeNode::Kind::Builtin && t->simple.empty() && !t->text.empty()) {
+        wvmcc::parser::TypeNodePtr next = unqualified(semantic.resolveTypeNameTypedefs(t));
+        if (next == t) break; // not a typedef-name
+        t = next;
+    }
+    return t;
+}
+
+static std::string signatureTypeOf(const wvmcc::parser::TypeNodePtr& type, const TypeMap& typeMap,
+                                   const wvmcc::parser::Semantic& semantic) {
+    using Kind = wvmcc::parser::TypeNode::Kind;
+    using STS = wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier;
+    const auto t = resolvedType(type, semantic);
+    if (!t) return "?";
+    switch (t->kind) {
+    case Kind::Builtin: {
+        if (t->simple.empty()) return "?";
+        for (auto s : t->simple) {
+            if (s == STS::Void) return "v";
+            if (s == STS::Bool) return "b";
+            if (s == STS::Complex || s == STS::Imaginary) return "?";
+            if (s == STS::Double) return "f64";
+            if (s == STS::Float) return "f32";
+        }
+        const size_t bits = typeMap.byteSize(t) * 8;
+        if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return "?";
+        return std::string(typeMap.isUnsignedScalarInteger(t) ? "u" : "i") + std::to_string(bits);
+    }
+    case Kind::Enum:
+        return "i32";
+    case Kind::Pointer:
+    case Kind::Array: {
+        const auto target = resolvedType(t->kind == Kind::Pointer ? t->pointee : t->element, semantic);
+        if (target && target->kind == Kind::Function) {
+            return "F" + signatureOf(target->element, target->params, target->isVariadic, typeMap, semantic);
+        }
+        if (target && target->kind == Kind::Builtin && typeMap.byteSize(target) == 1) {
+            for (auto s : target->simple) {
+                if (s == STS::Char) return "s";
+            }
+        }
+        return "p";
+    }
+    case Kind::Function:
+        return "F" + signatureOf(t->element, t->params, t->isVariadic, typeMap, semantic);
+    case Kind::Struct:
+    case Kind::Union:
+    case Kind::Qualified:
+        return "?";
+    }
+    return "?";
+}
+
+void ModuleCodegen::recordSignature(const std::vector<wvmcc::parser::GnuAttribute>& attrs,
+                                    wvmcc::link::SignatureRecord::Kind kind,
+                                    const std::string& name,
+                                    const wvmcc::parser::TypeNodePtr& returnType,
+                                    const std::vector<wvmcc::parser::Parameter>& params,
+                                    bool isVariadic,
+                                    const std::optional<wvmcc::SourceSpan>& span) {
+    bool marked = false;
+    for (const auto& attr : attrs) {
+        if (attr.name == "wvmcc_signature") marked = true;
+    }
+    if (!marked) return;
+    auto error = [&](const std::string& message) {
+        wvmcc::Diagnostic d;
+        d.severity = wvmcc::Diagnostic::Severity::Error;
+        d.message = message;
+        if (span) d.span = *span;
+        diagnostics_.push_back(std::move(d));
+    };
+
+    std::vector<wvmcc::parser::TypeNodePtr> paramTypes;
+    if (!isVoidParamList(params)) {
+        for (const auto& p : params) {
+            paramTypes.push_back(semantic_.canonicalTypeRepr(p.specifiers, p.declarator));
+        }
+    }
+    std::string signature = signatureOf(returnType, paramTypes, isVariadic, typeMap_, semantic_);
+
+    // A buffer is a pointer and a length, named the way GCC's
+    // access(mode, ref-index, size-index) names them: 1-based parameter
+    // positions. The mode is not recorded -- a binding copies the bytes in
+    // either case.
+    for (const auto& attr : attrs) {
+        if (attr.name != "access") continue;
+        if (attr.intArgs.size() != 2) {
+            error("'" + name + "': wvmcc_signature reads access(mode, ref-index, size-index) "
+                  "with both indices");
+            return;
+        }
+        const long long ref = attr.intArgs[0], size = attr.intArgs[1];
+        const long long count = (long long)paramTypes.size();
+        if (ref < 1 || ref > count || size < 1 || size > count || ref == size) {
+            error("'" + name + "': access(" + std::to_string(ref) + ", " + std::to_string(size) +
+                  ") does not name two parameters of its " + std::to_string(count));
+            return;
+        }
+        const std::string refType = signatureTypeOf(paramTypes[(size_t)ref - 1], typeMap_, semantic_);
+        const std::string sizeType = signatureTypeOf(paramTypes[(size_t)size - 1], typeMap_, semantic_);
+        if ((refType != "p" && refType != "s") || sizeType.empty() ||
+            (sizeType[0] != 'i' && sizeType[0] != 'u')) {
+            error("'" + name + "': access(" + std::to_string(ref) + ", " + std::to_string(size) +
+                  ") needs a data pointer and an integer length");
+            return;
+        }
+        signature += "@" + std::to_string(ref) + ":" + std::to_string(size);
+    }
+    signatures_.push_back({kind, name, std::move(signature)});
+}
+
 void ModuleCodegen::registerFunctionDef(const wvmcc::parser::FunctionDefPtr& funcDef) {
     if (!funcDef) return;
 
@@ -615,6 +971,7 @@ void ModuleCodegen::registerFunctionDef(const wvmcc::parser::FunctionDefPtr& fun
             auto pt = semantic_.canonicalTypeRepr(p.specifiers, p.declarator);
             sym.paramTypes.push_back(
                 pt ? typeMap_.toWasmType(pt) : WasmVM::ValueType::i32);
+            sym.paramTypeNodes.push_back(pt);
         }
     }
     symbolTable_.defineFunction(name, sym);
@@ -655,6 +1012,7 @@ void ModuleCodegen::registerFunctionDef(const wvmcc::parser::FunctionDefPtr& fun
         // but useless when this object is destined for libc.a.
         if (!exportName && compileMode_ == CompileMode::Linkable && name != "main") {
             exportName = name;
+            linkOnlyExports_.push_back(name);
         }
         if (exportName) {
             WasmVM::WasmExport ex;
@@ -664,10 +1022,54 @@ void ModuleCodegen::registerFunctionDef(const wvmcc::parser::FunctionDefPtr& fun
             module_.exports.push_back(ex);
         }
     }
+
+    // A described definition is described by the name it is
+    // exported under, which only an explicit export gives it -- the linkable
+    // auto-export is dropped at link.
+    bool described = false;
+    for (const auto& attr : funcDef->gnuAttributes) {
+        if (attr.name == "wvmcc_signature") described = true;
+    }
+    if (described) {
+        std::optional<std::string> interfaceName;
+        if (!isStatic) {
+            for (const auto& attr : funcDef->gnuAttributes) {
+                if (attr.name == "export_name" && !attr.stringArgs.empty()) {
+                    interfaceName = attr.stringArgs[0];
+                } else if (attr.name == "visibility" && !attr.stringArgs.empty() &&
+                           attr.stringArgs[0] == "default" && !interfaceName) {
+                    interfaceName = name;
+                }
+            }
+        }
+        if (!interfaceName) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "'" + name + "': wvmcc_signature on a definition needs export_name or "
+                        "visibility(\"default\") -- the signature is described by its export name";
+            d.span = funcDef->span;
+            diagnostics_.push_back(std::move(d));
+        } else {
+            recordSignature(funcDef->gnuAttributes, wvmcc::link::SignatureRecord::Exported,
+                            *interfaceName, sym.type, funcDef->params, funcDef->isVariadic,
+                            funcDef->span);
+        }
+    }
 }
 
 void ModuleCodegen::registerFunctionDeclaration(const wvmcc::parser::DeclarationPtr& decl) {
     if (!decl || !decl->declarator) return;
+
+    // A name with internal linkage must never become an import: an import is
+    // external visibility, exactly what `static` denies. Only an *undefined*
+    // static declaration reaches here — one with a definition is filtered out
+    // by definedInTU — so this is a declaration with nothing behind it.
+    // Evaluated uses are already a 6.9p3 error from Semantic; what still has
+    // to work is an unevaluated one (`sizeof(&f)`), which needs the type but
+    // never the index. So the symbol is registered with its real signature and
+    // funcIndex -1, and no import entry is emitted.
+    const bool internalLinkage =
+        decl->specifiers.hasStorage(wvmcc::parser::StorageClass::Static);
 
     auto ft = buildFuncTypeFromDecl(decl);
     WasmVM::index_t typeidx = internFuncType(ft);
@@ -685,11 +1087,13 @@ void ModuleCodegen::registerFunctionDeclaration(const wvmcc::parser::Declaration
         }
     }
 
-    WasmVM::WasmImport imp;
-    imp.module = importModule;
-    imp.name = importName;
-    imp.desc = typeidx;
-    module_.imports.push_back(imp);
+    if (!internalLinkage) {
+        WasmVM::WasmImport imp;
+        imp.module = importModule;
+        imp.name = importName;
+        imp.desc = typeidx;
+        module_.imports.push_back(imp);
+    }
 
     FuncSymbol sym;
     // Carry the structured return type so call-site type queries
@@ -697,8 +1101,11 @@ void ModuleCodegen::registerFunctionDeclaration(const wvmcc::parser::Declaration
     // i32 fallback that was used before — that fallback corrupted casts
     // applied to imported-function return values.
     sym.type = buildReturnTypeNode(decl->specifiers, decl->declarator, semantic_);
-    sym.funcIndex = nextFuncIndex_++;
-    sym.isImport = true;
+    // -1 marks "declared, no body and no import" — not callable. Only an
+    // internal-linkage declaration gets it, and it must not consume a function
+    // index, since indices are the import section's own numbering.
+    sym.funcIndex = internalLinkage ? -1 : (int)nextFuncIndex_++;
+    sym.isImport = !internalLinkage;
     sym.noReturn = isNoReturn(decl->specifiers, decl->gnuAttributes);
     if (decl->declarator->kind == wvmcc::parser::Declarator::Kind::Function) {
         sym.isVariadic = decl->declarator->function.isVariadic;
@@ -714,10 +1121,32 @@ void ModuleCodegen::registerFunctionDeclaration(const wvmcc::parser::Declaration
                 auto pt = semantic_.canonicalTypeRepr(p.specifiers, p.declarator);
                 sym.paramTypes.push_back(
                     pt ? typeMap_.toWasmType(pt) : WasmVM::ValueType::i32);
+                sym.paramTypeNodes.push_back(pt);
             }
         }
     }
     symbolTable_.defineFunction(name, sym);
+
+    // A described declaration names a function some other input
+    // defines (in a binding generator's case, the code it generates).
+    if (decl->declarator->kind == wvmcc::parser::Declarator::Kind::Function) {
+        bool described = false;
+        for (const auto& attr : decl->gnuAttributes) {
+            if (attr.name == "wvmcc_signature") described = true;
+        }
+        if (described && internalLinkage) {
+            wvmcc::Diagnostic d;
+            d.severity = wvmcc::Diagnostic::Severity::Error;
+            d.message = "'" + name + "': wvmcc_signature on a static declaration -- "
+                        "nothing outside this file can define it";
+            d.span = decl->span;
+            diagnostics_.push_back(std::move(d));
+        } else {
+            recordSignature(decl->gnuAttributes, wvmcc::link::SignatureRecord::Declared, name,
+                            sym.type, decl->declarator->function.params,
+                            decl->declarator->function.isVariadic, decl->span);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +1179,7 @@ void ModuleCodegen::emitFuncTable() {
         t.limits.min = 0;
         t.limits.max = std::nullopt;
         t.limits.is64 = false;
-        t.reftype = WasmVM::RefType::funcref;
+        t.elemtype = WasmVM::ValueType(WasmVM::ValueType::funcref);
         module_.tables.push_back(t);
         return;
     }
@@ -764,7 +1193,7 @@ void ModuleCodegen::emitFuncTable() {
     t.limits.min = (WasmVM::offset_t)nslots;
     t.limits.max = (WasmVM::offset_t)nslots;
     t.limits.is64 = false;
-    t.reftype = WasmVM::RefType::funcref;
+    t.elemtype = WasmVM::ValueType(WasmVM::ValueType::funcref);
     module_.tables.push_back(t);
 
     // Active element segment: table[slot] = ref.func(funcIndex). Order the
@@ -773,7 +1202,7 @@ void ModuleCodegen::emitFuncTable() {
     for (const auto& [name, slot] : funcTableSlots_) bySlot[slot] = name;
 
     WasmVM::WasmElem elem;
-    elem.type = WasmVM::RefType::funcref;
+    elem.type = WasmVM::ValueType(WasmVM::ValueType::funcref);
     elem.mode.type = WasmVM::WasmElem::ElemMode::Mode::active;
     elem.mode.tableidx = 0;
     elem.mode.offset = WasmVM::Instr::I32_const{0};
@@ -843,8 +1272,15 @@ void ModuleCodegen::emitFunctionDefinition(const wvmcc::parser::FunctionDefPtr& 
         }
     }
 
+    if (funcCodegen.hasFrame()) {   // optimizations#13
+        FrameInfo frame{(uint32_t)funcCodegen.getFramePointerLocal(),
+                        (uint64_t)funcCodegen.getFrameSize(), {}};
+        for (const auto& o : funcCodegen.getFrameObjects()) frame.objects.push_back({o.offset, o.size});
+        frames_[module_.funcs.size()].push_back(std::move(frame));
+    }
     codeFuncInfo_[module_.funcs.size()] =
         {getFuncName(funcDef->declarator), funcDef->span};
+    localNames_[(WasmVM::index_t)module_.funcs.size()] = funcCodegen.getLocalNames();   // #339
     module_.funcs.push_back(wasmFunc);
 }
 
@@ -852,11 +1288,47 @@ void ModuleCodegen::emitFunctionDefinition(const wvmcc::parser::FunctionDefPtr& 
 // (high nibble 0xF marks a tagged funcref-table slot). Kept in sync by value.
 static constexpr std::int64_t kModFuncPtrTag = (std::int64_t)0xF << 60;
 
+// #251: the pointer tag of an object placed in memory N (wvmcc_memidx(N),
+// N in 2..14), mirroring FunctionCodegen::kMemidxShift: the run-time `&obj`
+// ORs it in (emitApplyTag), so an address constant has to carry it too. A
+// mem[0] object's tag is 0. The linker only adds to these values (the data
+// delta, or the defining object's address for reloc.DATASYM), which leaves
+// the high nibble as it is.
+static std::int64_t memidxTag(std::uint8_t memidx) {
+    return memidx >= 2 ? (std::int64_t)memidx << 60 : 0;
+}
+
 // Strip top-level cv-qualifier wrappers to reach the real type shape.
 static wvmcc::parser::TypeNodePtr unwrapQual(wvmcc::parser::TypeNodePtr t) {
     using TK = wvmcc::parser::TypeNode::Kind;
     while (t && t->kind == TK::Qualified && t->pointee) t = t->pointee;
     return t;
+}
+
+// #288: is `init` a braced string literal, `{ "abc" }`, that initializes the
+// character array `t` as the string itself does (6.7.9p14, p15)? Exactly one
+// clause, with no designator, that is a string literal, for an array whose
+// element is an integer type (not _Bool) of the literal's element size: char
+// for "" and u8"", the 2- or 4-byte types for u"", U"" and L"". Semantic
+// unbraces such an initializer only for a whole object (#235); here it is a
+// member or an element.
+static bool isBracedStringForCharArray(const wvmcc::parser::TypeNodePtr& t,
+                                       const wvmcc::parser::InitializerPtr& init,
+                                       const TypeMap& typeMap) {
+    using namespace wvmcc::parser;
+    if (!t || t->kind != TypeNode::Kind::Array || !t->element || !init
+        || init->kind != Initializer::Kind::List || init->clauses.size() != 1
+        || !init->clauses[0].designators.empty())
+        return false;
+    const auto& c = init->clauses[0].init;
+    if (!c || c->kind != Initializer::Kind::Expr || !c->expr || c->expr->kind != Expr::Kind::String)
+        return false;
+    auto e = unwrapQual(t->element);
+    if (!e || e->kind != TypeNode::Kind::Builtin) return false;
+    using STS = DeclarationSpecifiers::SimpleTypeSpecifier;
+    for (auto s : e->simple)
+        if (s == STS::Bool || s == STS::Float || s == STS::Double) return false;
+    return typeMap.byteSize(e) == (size_t)static_cast<const StringLiteral&>(*c->expr).elemSize;
 }
 
 // LANG-6.6-06: evaluate the address of a designator (the operand of `&`, or an
@@ -879,9 +1351,18 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
         }
         if (auto sym = symbolTable_.lookup(id.name)) {
             if (auto* gm = std::get_if<GlobalMem>(&*sym)) {
-                if (gm->isImport) return std::nullopt; // address resolved at link
+                if (gm->isImport) {
+                    // #220: another TU defines it; its address is filled in
+                    // by the linker (reloc.DATASYM), which needs linking.
+                    if (compileMode_ != CompileMode::Linkable) return std::nullopt;
+                    Designator d;
+                    d.addr = memidxTag(gm->memidx); // #251: the addend carries the tag
+                    d.type = unwrapQual(gm->type);
+                    d.sym = id.name;
+                    return d;
+                }
                 Designator d;
-                d.addr = (std::int64_t)gm->address;
+                d.addr = (std::int64_t)gm->address | memidxTag(gm->memidx);
                 d.type = unwrapQual(gm->type);
                 return d;
             }
@@ -902,6 +1383,7 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
         Designator d;
         d.addr = base->addr + (std::int64_t)typeMap_.getFieldOffset(st, m.member);
         d.type = unwrapQual(fieldType);
+        d.sym = base->sym;
         return d;
     }
 
@@ -909,20 +1391,20 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
         const auto& ix = static_cast<const wvmcc::parser::IndexExpr&>(*e);
         // One operand designates an array (or address-constant pointer), the
         // other is an integer constant.
-        const wvmcc::parser::ExprPtr* arrE = nullptr;
+        // #170: the array operand's designator is kept, not evaluated again —
+        // a compound-literal operand would be materialized a second time.
         const wvmcc::parser::ExprPtr* idxE = nullptr;
+        std::optional<Designator> arr;
         auto baseDes = evalDesignator(ix.base);
         if (baseDes && baseDes->type && unwrapQual(baseDes->type)->kind == TK::Array) {
-            arrE = &ix.base; idxE = &ix.index;
+            arr = baseDes; idxE = &ix.index;
         } else {
             auto idxDes = evalDesignator(ix.index);
             if (idxDes && idxDes->type && unwrapQual(idxDes->type)->kind == TK::Array) {
-                arrE = &ix.index; idxE = &ix.base;     // commuted: k[arr]
+                arr = idxDes; idxE = &ix.base;         // commuted: k[arr]
             }
         }
-        if (arrE) {
-            auto arr = evalDesignator(*arrE);
-            if (!arr || !arr->type) return std::nullopt;
+        if (arr) {
             auto at = unwrapQual(arr->type);
             auto elem = at->element ? unwrapQual(at->element) : nullptr;
             if (!elem) return std::nullopt;
@@ -931,6 +1413,7 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
             Designator d;
             d.addr = arr->addr + (std::int64_t)(*k) * (std::int64_t)typeMap_.byteSize(elem);
             d.type = elem;
+            d.sym = arr->sym;
             return d;
         }
         // Indexing an address-constant pointer value: `(arr + 1)[2]`, `p[2]`
@@ -942,6 +1425,7 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
             Designator d;
             d.addr = ac->value + (std::int64_t)(*k) * (std::int64_t)typeMap_.byteSize(ac->pointee);
             d.type = ac->pointee;
+            d.sym = ac->sym;
             return d;
         }
         return std::nullopt;
@@ -956,10 +1440,24 @@ ModuleCodegen::evalDesignator(const wvmcc::parser::ExprPtr& e) {
                 Designator d;
                 d.addr = ac->value;
                 d.type = ac->pointee;
+                d.sym = ac->sym;
                 return d;
             }
         }
         return std::nullopt;
+    }
+
+    // #170: a file-scope compound literal is an object of static storage
+    // duration (6.5.2.5p5), so it designates a link-time address like a named
+    // static: `&(struct P){…}`, and sub-objects of it via `.` / `[k]`.
+    if (e->kind == K::CompoundLiteral) {
+        const auto& cl = static_cast<const wvmcc::parser::CompoundLiteral&>(*e);
+        auto addr = materializeCompoundLiteral(cl);
+        if (!addr) return std::nullopt;
+        Designator d;
+        d.addr = (std::int64_t)*addr;
+        d.type = unwrapQual(cl.type);
+        return d;
     }
 
     return std::nullopt;
@@ -975,7 +1473,20 @@ ModuleCodegen::evalAddressConstInit(const wvmcc::parser::ExprPtr& e) {
     // A pointer cast preserves the address value (LP64: all pointers are i64).
     if (e->kind == K::Cast) {
         const auto& c = static_cast<const wvmcc::parser::CastExpr&>(*e);
-        return evalAddressConstInit(c.expr);
+        auto ac = evalAddressConstInit(c.expr);
+        // #250: after `(T *)`, pointer arithmetic is in units of T (6.5.6p8),
+        // so `(char *)arr + 4` moves 4 bytes. A cast to void * keeps the
+        // operand's pointee (arithmetic on void * is not C, 6.5.6p2). A cast
+        // to a typedef name arrives here resolved by Semantic (#253).
+        auto ct = unwrapQual(c.type);
+        if (ac && ct && ct->kind == TK::Pointer && ct->pointee) {
+            auto pt = unwrapQual(ct->pointee);
+            using STS = wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier;
+            bool isVoid = pt && pt->kind == TK::Builtin && pt->simple.size() == 1
+                && pt->simple[0] == STS::Void;
+            if (pt && !isVoid) ac->pointee = pt;
+        }
+        return ac;
     }
 
     if (e->kind == K::Unary) {
@@ -990,6 +1501,7 @@ ModuleCodegen::evalAddressConstInit(const wvmcc::parser::ExprPtr& e) {
             } else {
                 ac.value = d->addr;
                 ac.pointee = d->type;
+                ac.sym = d->sym;
             }
             return ac;
         }
@@ -1007,17 +1519,42 @@ ModuleCodegen::evalAddressConstInit(const wvmcc::parser::ExprPtr& e) {
         }
         if (auto sym = symbolTable_.lookup(id.name)) {
             if (auto* gm = std::get_if<GlobalMem>(&*sym)) {
-                if (gm->isImport) return std::nullopt;
+                // #220: an array another TU defines decays to its address,
+                // filled in by the linker.
+                if (gm->isImport && compileMode_ != CompileMode::Linkable)
+                    return std::nullopt;
                 auto t = unwrapQual(gm->type);
                 if (t && t->kind == TK::Array) {       // array-to-pointer decay
                     AddrConst ac;
-                    ac.value = (std::int64_t)gm->address;
+                    if (gm->isImport) ac.sym = id.name;
+                    else ac.value = (std::int64_t)gm->address;
+                    ac.value |= memidxTag(gm->memidx); // #251
                     ac.pointee = t->element ? unwrapQual(t->element) : nullptr;
                     return ac;
                 }
             }
         }
         return std::nullopt;
+    }
+
+    // #161: a string literal is an array of static storage duration (6.4.5p6)
+    // that decays to a pointer to its first char — an address constant.
+    // Intern it like a string literal in a function body, so the same
+    // literal shares one copy and emitStringLiterals writes its bytes; the
+    // site is relocated with the rest of this TU's mem[0] data. Without this
+    // case the pointer was left zero and the literal never emitted.
+    if (e->kind == K::String) {
+        const auto& sl = static_cast<const wvmcc::parser::StringLiteral&>(*e);
+        AddrConst ac;
+        // #168: a wide literal's terminator is one element of zeros; the
+        // allocator appends one zero byte, so add the rest.
+        ac.value = (std::int64_t)dataAllocator_.internString(
+            sl.value + std::string((size_t)sl.elemSize - 1, '\0'));
+        auto ch = wvmcc::parser::make_ast<wvmcc::parser::TypeNode>();
+        ch->kind = TK::Builtin;
+        ch->simple = wvmcc::parser::literalElementSpecs(sl.prefix);
+        ac.pointee = ch;
+        return ac;
     }
 
     // A file-scope compound literal (6.5.2.5p5: static storage duration). Bake
@@ -1118,10 +1655,7 @@ ModuleCodegen::materializeCompoundLiteral(const wvmcc::parser::CompoundLiteral& 
     seg.init = std::move(bytes);
     size_t dataIdx = module_.datas.size();
     module_.datas.push_back(std::move(seg));
-    for (const auto& [boff, isFunc] : literalSites) {
-        if (isFunc) dataSegFuncPtrRelocs_.push_back({dataIdx, boff});
-        else        dataSegDataRelocs_.push_back({dataIdx, boff});
-    }
+    drainPendingAddrSites(dataIdx, literalSites);
     return addr;
 }
 
@@ -1155,12 +1689,307 @@ static bool encodeScalarConstInit(const wvmcc::parser::ExprPtr& expr,
     }
     // Fold any integer constant expression (literals, unary +/-, |, <<, &,
     // arithmetic, enum constants, …) — e.g. `_F_WRITE | _F_LINEBUF`.
-    auto folded = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(expr);
+    auto folded = wvmcc::parser::ConstExprEvaluator::foldIntegerArithmeticConstant(expr);
     if (!folded) return false;
     auto uv = (std::uint64_t)(std::int64_t)*folded;
     for (size_t i = 0; i < size && i < 8; ++i)
         out[i] = std::byte((uv >> (8 * i)) & 0xFF);
     return true;
+}
+
+// #208: write a constant into a bit-field's bits only, leaving the rest of
+// its storage unit (other bit-fields) as it is. `init` is the member's
+// initializer, an expression or a one-clause braced list (6.7.9p11). The
+// value is converted as by assignment: to 0/1 for _Bool, otherwise its low
+// `bitWidth` bits (6.7.2.1p10, 6.3.1.3).
+static bool encodeBitfieldConstInit(const wvmcc::parser::TypeNodePtr& fieldType,
+                                    const wvmcc::parser::InitializerPtr& init,
+                                    const BitFieldInfo& bi, size_t unitOff,
+                                    std::vector<std::byte>& out) {
+    using STS = wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier;
+    auto in = init;
+    while (in && in->kind == wvmcc::parser::Initializer::Kind::List) {
+        if (in->clauses.empty()) return false;
+        in = in->clauses.front().init;
+    }
+    if (!in || !in->expr) return false;
+    auto v = wvmcc::parser::ConstExprEvaluator::foldIntegerArithmeticConstant(in->expr);
+    if (!v) return false;
+    std::uint64_t uv = (std::uint64_t)(std::int64_t)*v;
+    auto t = fieldType;
+    while (t && t->kind == wvmcc::parser::TypeNode::Kind::Qualified) t = t->pointee;
+    if (t && t->kind == wvmcc::parser::TypeNode::Kind::Builtin)
+        for (auto s : t->simple) if (s == STS::Bool) uv = (uv != 0);
+    const size_t unit = bi.storageSize;
+    if (unit == 0 || unit > 8 || unitOff + unit > out.size()) return false;
+    const std::uint64_t mask = bi.bitWidth >= 64 ? ~0ull : ((1ull << bi.bitWidth) - 1);
+    std::uint64_t word = 0;
+    for (size_t i = 0; i < unit; ++i)
+        word |= (std::uint64_t)std::to_integer<unsigned>(out[unitOff + i]) << (8 * i);
+    word = (word & ~(mask << bi.bitOffset)) | ((uv & mask) << bi.bitOffset);
+    for (size_t i = 0; i < unit; ++i)
+        out[unitOff + i] = std::byte((word >> (8 * i)) & 0xFF);
+    return true;
+}
+
+// #228: reduce an integer to the width and signedness of its type
+// (6.3.1.3: modulo 2^N for an unsigned type; wvmcc also wraps a signed one,
+// as the generated code does).
+static std::int64_t fitInteger(std::int64_t v, unsigned bits, bool uns) {
+    switch (bits) {
+        case 8:  return uns ? (std::int64_t)(std::uint8_t)v  : (std::int64_t)(std::int8_t)v;
+        case 16: return uns ? (std::int64_t)(std::uint16_t)v : (std::int64_t)(std::int16_t)v;
+        case 32: return uns ? (std::int64_t)(std::uint32_t)v : (std::int64_t)(std::int32_t)v;
+        default: return v;
+    }
+}
+
+// The integer promotions (6.3.1.1p2): a type narrower than int becomes int.
+ModuleCodegen::ArithConst ModuleCodegen::promoteInteger(ArithConst t) {
+    if (t.k == ArithConst::K::Int && (t.bits < 32 || t.isBool)) {
+        t.bits = 32; t.uns = false; t.isBool = false;
+    }
+    return t;
+}
+
+// The usual arithmetic conversions (6.3.1.8p1) of two promoted types.
+ModuleCodegen::ArithConst ModuleCodegen::commonArithType(ArithConst a, ArithConst b) {
+    using K = ArithConst::K;
+    ArithConst r;
+    if (a.k == K::F64 || b.k == K::F64) { r.k = K::F64; return r; }
+    if (a.k == K::F32 || b.k == K::F32) { r.k = K::F32; return r; }
+    a = promoteInteger(a); b = promoteInteger(b);
+    r.k = K::Int;
+    if (a.uns == b.uns) { r.bits = std::max(a.bits, b.bits); r.uns = a.uns; return r; }
+    const auto& u = a.uns ? a : b;
+    const auto& s = a.uns ? b : a;
+    if (u.bits >= s.bits) { r.bits = u.bits; r.uns = true; }
+    else                  { r.bits = s.bits; r.uns = false; }
+    return r;
+}
+
+bool ModuleCodegen::arithTypeOf(const wvmcc::parser::TypeNodePtr& type, ArithConst& out) const {
+    using TK = wvmcc::parser::TypeNode::Kind;
+    using STS = wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier;
+    auto t = unwrapQual(type);
+    if (!t) return false;
+    out = ArithConst{};
+    if (t->kind == TK::Enum) { out.k = ArithConst::K::Int; out.bits = 32; out.uns = false; return true; }
+    if (t->kind != TK::Builtin) return false;
+    for (auto s : t->simple)
+        if (s == STS::Void || s == STS::Complex || s == STS::Imaginary) return false;
+    auto wt = typeMap_.toWasmType(t);
+    if (wt.kind == WasmVM::ValueType::f32) { out.k = ArithConst::K::F32; return true; }
+    if (wt.kind == WasmVM::ValueType::f64) { out.k = ArithConst::K::F64; return true; }
+    if (wt.kind != WasmVM::ValueType::i32 && wt.kind != WasmVM::ValueType::i64) return false;
+    size_t sz = typeMap_.byteSize(t);
+    if (sz != 1 && sz != 2 && sz != 4 && sz != 8) return false;
+    out.k = ArithConst::K::Int;
+    out.bits = (unsigned)(sz * 8);
+    for (auto s : t->simple) if (s == STS::Bool) out.isBool = true;
+    out.uns = out.isBool || typeMap_.isUnsignedScalarInteger(t);
+    return true;
+}
+
+bool ModuleCodegen::convertArithConst(const ArithConst& v, const ArithConst& to, ArithConst& out) {
+    using K = ArithConst::K;
+    out = to;
+    if (to.k == K::Int) {
+        if (v.k == K::Int) {
+            if (to.isBool) { out.i = v.i != 0; return true; }       // 6.3.1.2
+            out.i = fitInteger(v.i, to.bits, to.uns);                // 6.3.1.3
+            return true;
+        }
+        double x = v.k == K::F32 ? (double)v.f : v.d;
+        if (std::isnan(x)) return to.isBool ? (out.i = 1, true) : false;
+        if (to.isBool) { out.i = x != 0.0; return true; }            // 6.3.1.2
+        // 6.3.1.4p1: discard the fraction; a value that does not fit is
+        // undefined, so it is not folded.
+        double tx = std::trunc(x);
+        double lo, hi; // the valid range is lo <= tx < hi
+        if (to.uns) { lo = 0.0; hi = std::ldexp(1.0, (int)to.bits); }
+        else { lo = -std::ldexp(1.0, (int)to.bits - 1); hi = std::ldexp(1.0, (int)to.bits - 1); }
+        if (!(tx >= lo && tx < hi)) return false;
+        if (to.uns && to.bits == 64) out.i = (std::int64_t)(std::uint64_t)tx;
+        else out.i = (std::int64_t)tx;
+        return true;
+    }
+    // To a floating type (6.3.1.4p2, 6.3.1.5): one correctly rounded step.
+    if (v.k == K::Int) {
+        bool u64 = v.uns && v.bits == 64;
+        if (to.k == K::F32) out.f = u64 ? (float)(std::uint64_t)v.i : (float)v.i;
+        else                out.d = u64 ? (double)(std::uint64_t)v.i : (double)v.i;
+        return true;
+    }
+    if (to.k == K::F32) out.f = v.k == K::F32 ? v.f : (float)v.d;
+    else                out.d = v.k == K::F64 ? v.d : (double)v.f;
+    return true;
+}
+
+bool ModuleCodegen::foldArithConst(const wvmcc::parser::ExprPtr& e, ArithConst& out) const {
+    using K = wvmcc::parser::Expr::Kind;
+    using AK = ArithConst::K;
+    if (!e) return false;
+    switch (e->kind) {
+    case K::Float: {
+        const auto& fl = static_cast<const wvmcc::parser::FloatLiteral&>(*e);
+        out = ArithConst{};
+        // The same value the generated code uses for the literal.
+        if (fl.isFloat) { out.k = AK::F32; out.f = (float)fl.value; }
+        else            { out.k = AK::F64; out.d = fl.value; }
+        return true;
+    }
+    case K::Integer: {
+        const auto& il = static_cast<const wvmcc::parser::IntegerLiteral&>(*e);
+        out = ArithConst{};
+        out.bits = (il.isLong || il.isLongLong) ? 64 : 32;
+        out.uns = il.isUnsigned;
+        out.i = fitInteger(il.value, out.bits, out.uns);
+        return true;
+    }
+    case K::Char: {
+        // A character constant has type int; a u'' one char16_t, which
+        // promotes to int; a U'' one char32_t (unsigned int); an L'' one
+        // wchar_t (int) (6.4.4.4p10, p11).
+        const auto& cl = static_cast<const wvmcc::parser::CharLiteral&>(*e);
+        auto v = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(e);
+        if (!v) return false;
+        out = ArithConst{};
+        out.uns = cl.prefix == 'U';
+        out.i = fitInteger(*v, 32, out.uns);
+        return true;
+    }
+    case K::Ident: {
+        // An enumeration constant (int, 6.4.4.3p2).
+        auto v = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(e);
+        if (!v) return false;
+        out = ArithConst{};
+        out.i = fitInteger(*v, 32, false);
+        return true;
+    }
+    case K::Sizeof:
+    case K::AlignOf: {
+        // size_t, which is unsigned long (64 bits) in wvmcc.
+        auto v = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(e);
+        if (!v) return false;
+        out = ArithConst{};
+        out.bits = 64; out.uns = true; out.i = *v;
+        return true;
+    }
+    case K::Cast: {
+        const auto& c = static_cast<const wvmcc::parser::CastExpr&>(*e);
+        ArithConst to, v;
+        if (!arithTypeOf(c.type, to)) return false;
+        if (!foldArithConst(c.expr, v)) return false;
+        return convertArithConst(v, to, out);
+    }
+    case K::Unary: {
+        const auto& u = static_cast<const wvmcc::parser::UnaryExpr&>(*e);
+        if (u.op != "+" && u.op != "-") return false;
+        ArithConst v;
+        if (!foldArithConst(u.rhs, v)) return false;
+        v = promoteInteger(v);
+        out = v;
+        if (u.op == "+") return true;
+        if (v.k == AK::F32) { out.f = -v.f; return true; }
+        if (v.k == AK::F64) { out.d = -v.d; return true; }
+        if (!v.uns && v.i == (v.bits == 64 ? INT64_MIN : (std::int64_t)INT32_MIN))
+            return false; // signed overflow is undefined (6.5p5)
+        out.i = fitInteger((std::int64_t)(0 - (std::uint64_t)v.i), v.bits, v.uns);
+        return true;
+    }
+    case K::Binary: {
+        const auto& b = static_cast<const wvmcc::parser::BinaryExpr&>(*e);
+        if (b.op != "+" && b.op != "-" && b.op != "*" && b.op != "/") return false;
+        ArithConst l, r;
+        if (!foldArithConst(b.lhs, l) || !foldArithConst(b.rhs, r)) return false;
+        ArithConst ct = commonArithType(l, r);
+        ArithConst lc, rc;
+        if (!convertArithConst(l, ct, lc) || !convertArithConst(r, ct, rc)) return false;
+        out = ct;
+        // One operation per statement, in the operands' common type, so
+        // nothing is fused or kept at a wider precision (FLT_EVAL_METHOD 0,
+        // no contraction: docs/spec.md).
+        if (ct.k == AK::F32) {
+            float x = lc.f, y = rc.f, z;
+            if (b.op == "+") z = x + y;
+            else if (b.op == "-") z = x - y;
+            else if (b.op == "*") z = x * y;
+            else z = x / y;
+            out.f = z;
+            return true;
+        }
+        if (ct.k == AK::F64) {
+            double x = lc.d, y = rc.d, z;
+            if (b.op == "+") z = x + y;
+            else if (b.op == "-") z = x - y;
+            else if (b.op == "*") z = x * y;
+            else z = x / y;
+            out.d = z;
+            return true;
+        }
+        // Integer operands only: let the integer evaluator do it when it can
+        // (it already follows C's rules); otherwise, for an operand that came
+        // from a floating expression, compute + - * / here.
+        if (auto v = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(e)) {
+            out.i = fitInteger(*v, ct.bits, ct.uns);
+            return true;
+        }
+        if (ct.uns) {
+            std::uint64_t x = (std::uint64_t)lc.i, y = (std::uint64_t)rc.i, z;
+            if (b.op == "+") z = x + y;
+            else if (b.op == "-") z = x - y;
+            else if (b.op == "*") z = x * y;
+            else { if (y == 0) return false; z = x / y; }
+            out.i = fitInteger((std::int64_t)z, ct.bits, true);
+            return true;
+        }
+        // Signed: the result must fit (6.5p5), and division by zero is
+        // undefined (6.5.5p5).
+        __int128 x = lc.i, y = rc.i, z;
+        if (b.op == "+") z = x + y;
+        else if (b.op == "-") z = x - y;
+        else if (b.op == "*") z = x * y;
+        else { if (y == 0) return false; z = x / y; }
+        __int128 lo = ct.bits == 64 ? (__int128)INT64_MIN : (__int128)INT32_MIN;
+        __int128 hi = ct.bits == 64 ? (__int128)INT64_MAX : (__int128)INT32_MAX;
+        if (z < lo || z > hi) return false;
+        out.i = (std::int64_t)z;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+std::optional<std::pair<size_t, wvmcc::parser::TypeNodePtr>>
+ModuleCodegen::descendDesignators(size_t off, wvmcc::parser::TypeNodePtr type,
+                                  const std::vector<wvmcc::parser::Designator>& ds,
+                                  size_t from, BitFieldInfo* lastBit) {
+    using TK = wvmcc::parser::TypeNode::Kind;
+    using DK = wvmcc::parser::Designator::Kind;
+    for (size_t i = from; i < ds.size(); ++i) {
+        auto t = unwrapQual(type);
+        if (!t) return std::nullopt;
+        if (lastBit) *lastBit = BitFieldInfo{};
+        if (ds[i].kind == DK::Index) {
+            if (t->kind != TK::Array || !t->element || !ds[i].index) return std::nullopt;
+            auto k = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(*ds[i].index);
+            size_t esz = typeMap_.byteSize(t->element);
+            if (!k || *k < 0 || esz == 0) return std::nullopt;
+            if (t->sizeExpr && (size_t)*k >= typeMap_.byteSize(t) / esz) return std::nullopt;
+            off += (size_t)*k * esz;
+            type = t->element;
+        } else {
+            if (t->kind != TK::Struct && t->kind != TK::Union) return std::nullopt;
+            auto ft = typeMap_.getFieldType(t, ds[i].member);
+            if (!ft) return std::nullopt;
+            off += typeMap_.getFieldOffset(t, ds[i].member);
+            if (lastBit) *lastBit = typeMap_.getFieldBitInfo(t, ds[i].member);
+            type = ft;
+        }
+    }
+    return std::make_pair(off, type);
 }
 
 bool ModuleCodegen::encodeConstInit(const wvmcc::parser::TypeNodePtr& type,
@@ -1188,13 +2017,13 @@ bool ModuleCodegen::encodeConstInit(const wvmcc::parser::TypeNodePtr& type,
             size_t elemSize = typeMap_.byteSize(t->element);
             size_t arrayBytes = typeMap_.byteSize(t);
             if (elemSize == 0 || base + arrayBytes > out.size()) return false;
-            // One element per source character (the lexer strips the encoding
-            // prefix); each is written little-endian in `elemSize` bytes, so a
-            // wide-char array (wchar_t[]) widens each char. A NUL terminator and
-            // any padding are the zeros already present in `out`.
-            size_t nchars = std::min(sl.value.size(), arrayBytes / elemSize);
+            // One array element per literal element (#168: a u""/U""/L""
+            // literal's elements are its UTF-16/UTF-32 code units), written
+            // little-endian in `elemSize` bytes. A NUL terminator and any
+            // padding are the zeros already present in `out`.
+            size_t nchars = std::min(sl.elementCount(), arrayBytes / elemSize);
             for (size_t i = 0; i < nchars; ++i) {
-                std::uint64_t cv = (unsigned char)sl.value[i];
+                std::uint64_t cv = (std::uint64_t)sl.element(i);
                 for (size_t b = 0; b < elemSize; ++b)
                     out[base + i * elemSize + b] = std::byte((cv >> (8 * b)) & 0xFF);
             }
@@ -1204,33 +2033,108 @@ bool ModuleCodegen::encodeConstInit(const wvmcc::parser::TypeNodePtr& type,
             return false; // aggregate initialized by a scalar expr — unsupported
         size_t sz = typeMap_.byteSize(t);
         if (sz == 0) sz = 4;
-        bool isFloat = false;
+        bool isFloat = false, isBool = false;
         if (t->kind == TK::Builtin) {
             using STS = wvmcc::parser::DeclarationSpecifiers::SimpleTypeSpecifier;
-            for (auto s : t->simple)
+            for (auto s : t->simple) {
                 if (s == STS::Float || s == STS::Double) isFloat = true;
+                if (s == STS::Bool) isBool = true;
+            }
         }
         if (base + sz > out.size()) return false;
         std::vector<std::byte> tmp(sz, std::byte{0});
-        if (encodeScalarConstInit(init->expr, sz, isFloat, tmp)) {
+        if (isBool) {
+            // #243: converting a scalar to _Bool gives 0 if it compares equal
+            // to 0, otherwise 1 (6.3.1.2p1) -- not the integer's low byte. A
+            // floating value goes to the #228 fold below, which converts it
+            // the same way.
+            if (auto v = wvmcc::parser::ConstExprEvaluator::foldIntegerArithmeticConstant(init->expr)) {
+                for (size_t i = 0; i < sz; ++i) out[base + i] = std::byte{0};
+                out[base] = std::byte(*v != 0 ? 1 : 0);
+                return true;
+            }
+        } else if (encodeScalarConstInit(init->expr, sz, isFloat, tmp)) {
             for (size_t i = 0; i < sz; ++i) out[base + i] = tmp[i];
+            return true;
+        }
+        // #228: an arithmetic constant expression with floating operands
+        // (or a floating value converted to an integer type), folded in the
+        // types the generated code would compute it in.
+        ArithConst target, value, conv;
+        if (arithTypeOf(t, target) && foldArithConst(init->expr, value)
+            && convertArithConst(value, target, conv)
+            && (target.k != ArithConst::K::Int || target.bits / 8 == sz)) {
+            std::uint64_t bits = 0;
+            if (conv.k == ArithConst::K::F32) {
+                std::uint32_t w; std::memcpy(&w, &conv.f, 4); bits = w;
+            } else if (conv.k == ArithConst::K::F64) {
+                std::memcpy(&bits, &conv.d, 8);
+            } else {
+                bits = (std::uint64_t)conv.i;
+            }
+            for (size_t i = 0; i < sz && i < 8; ++i)
+                out[base + i] = std::byte((bits >> (8 * i)) & 0xFF);
             return true;
         }
         // LANG-6.6-06: address constant (&obj, array/function decay, &arr[k],
         // arr + k, &s.m). Bake the link-time i64 value and record the site so
         // the linker rebases it when this TU's data / funcref table is merged.
         if (auto ac = evalAddressConstInit(init->expr)) {
+            if (isBool) {
+                // #243: an address constant converted to _Bool is 1. The
+                // address of an object or a function never compares equal to
+                // a null pointer (6.3.1.2p1, 6.5.9p6), so no relocation is
+                // needed: the value does not depend on where the linker puts it.
+                for (size_t i = 0; i < sz; ++i) out[base + i] = std::byte{0};
+                out[base] = std::byte{1};
+                return true;
+            }
             auto uv = (std::uint64_t)ac->value;
             for (size_t i = 0; i < sz && i < 8; ++i)
                 out[base + i] = std::byte((uv >> (8 * i)) & 0xFF);
-            pendingAddrSites_.emplace_back(base, ac->isFuncPtr);
+            pendingAddrSites_.push_back({base, ac->isFuncPtr, ac->sym});
             return true;
+        }
+        // #229: an integer constant cast to a pointer type (6.6p9). The
+        // pointer gets the integer's value, converted as the generated code
+        // converts it at run time: sign-extended from a signed type,
+        // zero-extended from an unsigned one, to the 8 bytes of a pointer.
+        // It is not an address in this TU, so no relocation is recorded.
+        if (t->kind == TK::Pointer) {
+            using EK = wvmcc::parser::Expr::Kind;
+            auto e = init->expr;
+            bool peeled = false;
+            // Peel pointer casts: a cast to a pointer type, or to a typedef
+            // name the parser left unresolved (a pointer or aggregate typedef;
+            // a scalar typedef is resolved to its builtin type).
+            while (e && e->kind == EK::Cast) {
+                const auto& c = static_cast<const wvmcc::parser::CastExpr&>(*e);
+                auto ct = unwrapQual(c.type);
+                bool ptrCast = ct && (ct->kind == TK::Pointer
+                    || (ct->kind == TK::Builtin && ct->simple.empty()));
+                if (!ptrCast) break;
+                e = c.expr;
+                peeled = true;
+            }
+            if (peeled) {
+                if (auto v = wvmcc::parser::ConstExprEvaluator::foldIntegerArithmeticConstant(e)) {
+                    auto uv = (std::uint64_t)(std::int64_t)*v;
+                    for (size_t i = 0; i < sz && i < 8; ++i)
+                        out[base + i] = std::byte((uv >> (8 * i)) & 0xFF);
+                    return true;
+                }
+            }
         }
         return false;
     }
 
     // Braced list initializer.
     const auto& clauses = init->clauses;
+    // #288: `{ "abc" }` for a character array member or element is "abc"
+    // (6.7.9p14); taken element by element, the string was the value of
+    // element 0, which got the low byte of its address.
+    if (isBracedStringForCharArray(t, init, typeMap_))
+        return encodeConstInit(t, clauses[0].init, base, out);
     if (t->kind == TK::Array) {
         auto elemType = t->element;
         if (!elemType) return false;
@@ -1239,13 +2143,12 @@ bool ModuleCodegen::encodeConstInit(const wvmcc::parser::TypeNodePtr& type,
         // Element index the next clause initializes; an index designator `[k]`
         // repositions it (6.7.9p17,p18), and a later clause for the same index
         // overrides the earlier one (p19) — which falls out naturally because
-        // `out` is simply rewritten. Nested designators (`[k].m`) in a global
-        // initializer are not yet supported.
+        // `out` is simply rewritten. #171: a nested designator (`[k].m`,
+        // `[k][j]`) descends into the element.
         size_t cursor = 0;
         for (const auto& cl : clauses) {
             if (!cl.designators.empty()) {
-                if (cl.designators.size() != 1
-                    || cl.designators.front().kind != wvmcc::parser::Designator::Kind::Index
+                if (cl.designators.front().kind != wvmcc::parser::Designator::Kind::Index
                     || !cl.designators.front().index)
                     return false;
                 auto vi = wvmcc::parser::ConstExprEvaluator::evalIntegerConstantExpr(
@@ -1253,36 +2156,64 @@ bool ModuleCodegen::encodeConstInit(const wvmcc::parser::TypeNodePtr& type,
                 if (!vi.has_value()) return false;
                 cursor = (size_t)*vi;
             }
-            if (cl.init && !encodeConstInit(elemType, cl.init, base + cursor * elemSize, out))
-                return false;
+            if (cl.init) {
+                BitFieldInfo lastBit;
+                auto sub = descendDesignators(base + cursor * elemSize, elemType,
+                                              cl.designators, 1, &lastBit);
+                if (!sub) return false;
+                // #208: `[k].bf` names a bit-field of the element.
+                if (lastBit.isBitfield) {
+                    if (!encodeBitfieldConstInit(sub->second, cl.init, lastBit, sub->first, out))
+                        return false;
+                } else if (!encodeConstInit(sub->second, cl.init, sub->first, out))
+                    return false;
+            }
             cursor += 1;
         }
         return true;
     }
     if (t->kind == TK::Struct || t->kind == TK::Union) {
-        auto names = typeMap_.getOrderedFieldNames(t);
-        size_t limit = (t->kind == TK::Union) ? 1 : names.size();
-        // Field index the next clause initializes; a member designator `.m`
-        // repositions it to that field (6.7.9p17,p18). Nested designators
-        // (`.m.n`) in a global initializer are not yet supported.
+        // #197: members in declaration order, an anonymous member being one.
+        const auto slots = typeMap_.getMemberSlots(t);
+        size_t limit = (t->kind == TK::Union) ? 1 : slots.size();
+        // Member index the next clause initializes; a member designator `.m`
+        // repositions it to that member (6.7.9p17,p18). #171: a nested
+        // designator (`.m.n`, `.m[k]`) descends into the member. #197: a
+        // designator for a member of an anonymous member selects the anonymous
+        // member and descends into it.
         size_t cursor = 0;
         for (const auto& cl : clauses) {
+            std::vector<size_t> path;
             if (!cl.designators.empty()) {
-                if (cl.designators.size() != 1
-                    || cl.designators.front().kind != wvmcc::parser::Designator::Kind::Member)
+                if (cl.designators.front().kind != wvmcc::parser::Designator::Kind::Member)
                     return false;
-                const std::string& m = cl.designators.front().member;
-                size_t fi = 0; bool found = false;
-                for (; fi < names.size(); ++fi) if (names[fi] == m) { found = true; break; }
-                if (!found) return false;
-                cursor = fi;
+                path = typeMap_.findMemberPath(t, cl.designators.front().member);
+                if (path.empty()) return false;
+                cursor = path.front();
             }
-            if (cursor >= names.size() || cursor >= limit) break;
+            // #196: `limit` (one member for a union) applies to positional
+            // values; a designator may name any member (6.7.9p7).
+            if (cursor >= slots.size() || (cl.designators.empty() && cursor >= limit)) break;
             if (cl.init) {
-                auto fieldType   = typeMap_.getFieldType(t, names[cursor]);
-                size_t fieldOff  = typeMap_.getFieldOffset(t, names[cursor]);
+                auto fieldType   = slots[cursor].type;
+                size_t fieldOff  = base + slots[cursor].offset;
+                BitFieldInfo bit = slots[cursor].bit;
+                for (size_t k = 1; k < path.size() && fieldType; ++k) {
+                    const auto inner = typeMap_.getMemberSlots(fieldType);
+                    fieldOff += inner[path[k]].offset;
+                    bit = inner[path[k]].bit;
+                    fieldType = inner[path[k]].type;
+                }
                 if (!fieldType) return false;
-                if (!encodeConstInit(fieldType, cl.init, base + fieldOff, out))
+                BitFieldInfo lastBit;
+                auto sub = descendDesignators(fieldOff, fieldType, cl.designators, 1, &lastBit);
+                if (!sub) return false;
+                // #208: a bit-field takes only its own bits of the unit.
+                if (cl.designators.size() > 1) bit = lastBit;
+                if (bit.isBitfield) {
+                    if (!encodeBitfieldConstInit(sub->second, cl.init, bit, sub->first, out))
+                        return false;
+                } else if (!encodeConstInit(sub->second, cl.init, sub->first, out))
                     return false;
             }
             cursor += 1;
@@ -1338,6 +2269,23 @@ void ModuleCodegen::registerGlobalVars(const wvmcc::parser::TranslationUnitPtr& 
             }
         }
     }
+    // #227: every definition is registered now; encode once more the
+    // initializers that failed during registration. #256: one that still
+    // fails was accepted by semantic analysis as a constant, but this codegen
+    // cannot encode it yet. Its storage is left zeroed and the compile goes
+    // on, with a warning at the initializer (Owner ruling: keep the zero, warn).
+    // Each object is retried once, so it is warned about once.
+    auto retry = std::move(retryInits_);
+    retryInits_.clear();
+    for (const auto& p : retry) {
+        if (encodeAndEmitInit(p)) continue;
+        wvmcc::Diagnostic d;
+        d.severity = wvmcc::Diagnostic::Severity::Warning;
+        d.message = "initializer of '" + getFuncName(p.decl->declarator)
+                  + "' cannot be encoded by wvmcc yet; the object is zero-initialized";
+        d.span = (*p.decl->initializer)->span;
+        diagnostics_.push_back(std::move(d));
+    }
 }
 
 uint8_t ModuleCodegen::readPlacementMemidx(const wvmcc::parser::DeclarationPtr& decl) {
@@ -1350,10 +2298,10 @@ uint8_t ModuleCodegen::readPlacementMemidx(const wvmcc::parser::DeclarationPtr& 
             d.span = decl->span;
             diagnostics_.push_back(std::move(d));
         };
-        if (a.intArgs.empty()) { reject("wvmcc_memidx requires an integer memory index"); return 0; }
+        if (a.intArgs.empty()) { reject("internal error: wvmcc_memidx requires an integer memory index"); return 0; }
         long long n = a.intArgs.front();
         if (n < 2 || n > 14) {
-            reject("wvmcc_memidx index must be in 2..14 (0/1 reserved, 15 is the function-pointer tag)");
+            reject("internal error: wvmcc_memidx index must be in 2..14 (0/1 reserved, 15 is the function-pointer tag)");
             return 0;
         }
         ensureMemory((uint8_t)n);
@@ -1438,6 +2386,9 @@ void ModuleCodegen::registerGlobalVar(const wvmcc::parser::DeclarationPtr& decl)
         size_t align = typeMap_.byteAlignment(typeNode);
         if (size == 0) size = 4;
         if (align == 0) align = 4;
+        // #169: a declared _Alignas raises the placement alignment.
+        align = std::max(align, (size_t)std::max(0LL,
+            wvmcc::parser::ConstExprEvaluator::declaredAlignment(decl->specifiers)));
 
         addr = dataAllocator_.allocate(size, align);
 
@@ -1452,7 +2403,12 @@ void ModuleCodegen::registerGlobalVar(const wvmcc::parser::DeclarationPtr& decl)
         // Export this definition's address as a Wasm global so other TUs'
         // `extern` references resolve to it at link time. Materialized after
         // firstPass (once all global imports are counted) so the index is stable.
-        if (compileMode_ == CompileMode::Linkable) {
+        // A `static` object has internal linkage (6.2.2p3): no other TU may
+        // name it, so it gets no address-global (#151). Its own TU addresses
+        // it by relocated constant, which the linker rebases without an export.
+        const bool internalLinkage =
+            decl->specifiers.hasStorage(wvmcc::parser::StorageClass::Static);
+        if (compileMode_ == CompileMode::Linkable && !internalLinkage) {
             exportedDataGlobals_.push_back({name, addr});
         }
     }
@@ -1460,38 +2416,59 @@ void ModuleCodegen::registerGlobalVar(const wvmcc::parser::DeclarationPtr& decl)
     // Initializer: C requires a constant expression at file scope. Encode
     // scalar and aggregate (`{...}`) constants into an active data segment;
     // zero-init (no initializer or `= 0`) needs no segment since linear memory
-    // starts zeroed. A non-constant initializer leaves storage zeroed.
+    // starts zeroed. A non-constant initializer is a semantic error; a
+    // constant one this codegen cannot encode leaves storage zeroed, with a
+    // warning (#256, registerGlobalVars).
     if (!decl->initializer || !*decl->initializer) return;
-    const auto& init = *decl->initializer;
 
-    std::vector<std::byte> bytes(size, std::byte{0});
+    // #227: an initializer naming an object defined later in the TU fails
+    // here because that object is not registered yet; it is encoded again
+    // once every definition is registered (registerGlobalVars).
+    PendingInit p{decl, typeNode, addr, memidx, size, name};
+    if (!encodeAndEmitInit(p)) retryInits_.push_back(std::move(p));
+}
+
+bool ModuleCodegen::encodeAndEmitInit(const PendingInit& p) {
+    std::vector<std::byte> bytes(p.size, std::byte{0});
     pendingAddrSites_.clear();
-    if (!encodeConstInit(typeNode, init, 0, bytes)) { pendingAddrSites_.clear(); return; }
+    if (!encodeConstInit(p.type, *p.decl->initializer, 0, bytes)) {
+        pendingAddrSites_.clear();
+        return false;
+    }
     // Skip an all-zero segment (memory is already zeroed).
     bool allZero = true;
     for (auto b : bytes) if (b != std::byte{0}) { allZero = false; break; }
-    if (allZero) { pendingAddrSites_.clear(); return; }
+    // #220: a site the linker fills in needs its segment even when the
+    // addend (all the bytes hold so far) is zero.
+    for (const auto& ps : pendingAddrSites_) if (!ps.sym.empty()) allZero = false;
+    if (allZero) { pendingAddrSites_.clear(); return true; }
 
     WasmVM::WasmData seg;
     seg.mode.type = WasmVM::WasmData::DataMode::Mode::active;
-    seg.mode.memidx = memidx;
-    seg.mode.offset = WasmVM::Instr::I64_const{(WasmVM::i64_t)addr};
+    seg.mode.memidx = p.memidx;
+    seg.mode.offset = WasmVM::Instr::I64_const{(WasmVM::i64_t)p.addr};
     seg.init = std::move(bytes);
     size_t dataIdx = module_.datas.size();
     module_.datas.push_back(std::move(seg));
+    dataNames_[(WasmVM::index_t)dataIdx] = p.name;   // #339
 
     // LANG-6.6-06: register the address-constant sites encoded into this
     // segment so the linker rebases them. byteOffset is relative to base=0,
     // which is the segment's start (seg.init == the object's bytes).
-    for (const auto& [boff, isFunc] : pendingAddrSites_) {
-        if (isFunc) dataSegFuncPtrRelocs_.push_back({dataIdx, boff});
-        else        dataSegDataRelocs_.push_back({dataIdx, boff});
-    }
+    drainPendingAddrSites(dataIdx, pendingAddrSites_);
     pendingAddrSites_.clear();
+    return true;
 }
 
 void ModuleCodegen::emitStringLiterals() {
     for (auto& seg : dataAllocator_.getDataSegments()) {
+        // #339: named like the literal's data symbol, `$str.<address>`.
+        const auto* off = seg.mode.offset
+            ? std::get_if<WasmVM::Instr::I64_const>(&*seg.mode.offset) : nullptr;
+        if (off) {
+            dataNames_[(WasmVM::index_t)module_.datas.size()] =
+                std::string("$str.") + std::to_string(off->value);
+        }
         module_.datas.push_back(std::move(seg));
     }
 }
@@ -1543,7 +2520,8 @@ void ModuleCodegen::emitStartWrapper() {
     startwrapper::emitStartWrapper(module_,
                                    imports,
                                    (WasmVM::index_t)mainFuncIndex_,
-                                   mainHasArgv_);
+                                   mainHasArgv_,
+                                   (WasmVM::index_t)stackGrowFuncIdx_);
 }
 
 } // namespace wvmcc::codegen

@@ -1,12 +1,11 @@
 /* LANG-6.7.3-01 — type qualifiers recognized (C17 6.7.3p1,p6):
- * const, volatile, restrict, and _Atomic are valid type qualifiers; if the
+ * const, volatile and restrict are valid type qualifiers; if the
  * same qualifier appears more than once in the same specifier-qualifier-list
  * (directly or via typedefs), the behavior is the same as if it appeared
- * just once. */
+ * just once. _Atomic is not supported (#175, LANG-6.7.3-08). */
 
 const int ci = 10;
 volatile int vi = 20;
-_Atomic int ai = 30;
 
 /* Repeated qualifier counts once (6.7.3p6). */
 const const int cci = 40;
@@ -23,9 +22,6 @@ int main(void) {
     if (vi != 20) return 2;
     vi = 21;
     if (vi != 21) return 3;
-    if (ai != 30) return 4;
-    ai = 31;
-    if (ai != 31) return 5;
     if (cci != 40) return 6;
     if (tci != 50) return 7;
     if (vvi != 60) return 8;

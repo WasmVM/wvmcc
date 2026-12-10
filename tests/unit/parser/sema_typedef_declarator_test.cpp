@@ -83,10 +83,13 @@ int main() {
         }
     }
 
-        // VLA-specific diagnostics: expect a variably-modified warning at block scope
+        // VLA-specific diagnostics: a block-scope VLA is accepted (#293), but not
+        // with static storage duration (6.7.6.2p2); a VM typedef is accepted
+        // (#295), and an object declared with it is checked on its resolved
+        // type, so a static one is rejected the same way
         struct Case vlaCases[] = {
-            { "void h(int n) { int arr[n]; }\n", "variably-modified" },
-            { "void f(int n) { typedef int A[n]; A x; }\n", "variably-modified" },
+            { "void h(int n) { static int arr[n]; }\n", "variable length array cannot have static or thread storage duration" },
+            { "void f(int n) { typedef int A[n]; static A x; }\n", "variable length array cannot have static or thread storage duration" },
             // VLA at file scope must be an error (C17 §6.9.2 — not allowed)
             { "int n = 5; int arr[n];\n", "variably-modified type not allowed at file scope" },
         };

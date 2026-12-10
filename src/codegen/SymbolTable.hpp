@@ -20,6 +20,10 @@ struct ScalarLocal {
 struct MemoryLocal {
     wvmcc::parser::TypeNodePtr type;
     size_t frameOffset; // Offset from frame pointer
+    // #294: a variable length array is not in the frame. This i64 local holds
+    // its untagged mem[1] address; frameOffset is unused. Its element counts
+    // are FunctionCodegen::vlaCounts_ (#295).
+    int vlaBaseLocal = -1;
 };
 
 struct GlobalScalar {
@@ -60,6 +64,9 @@ struct FuncSymbol {
     // literal to a function whose parameter is i64 doesn't break
     // validation. Excludes any hidden trailing variadic spill-base param.
     std::vector<WasmVM::ValueType> paramTypes;
+    // Parallel to `paramTypes`: each parameter's C type (null when unknown),
+    // whose signedness the argument conversion needs (6.3.1.4).
+    std::vector<wvmcc::parser::TypeNodePtr> paramTypeNodes;
 };
 
 // Variant type for different symbol kinds

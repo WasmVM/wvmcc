@@ -6,9 +6,12 @@
 // contract. In *linkable* mode the export section doubles as the linker's
 // symbol table — the name-based import resolver (M2-L3) wires cross-TU calls by
 // matching imports against exports — so every non-static function is exported
-// under its C name. There is no separate wasm "linking" custom section in
-// wvmcc, so this is intrinsic to the resolver design, not an accident. `static`
-// is never exported in either mode; `export_name` always overrides the C name.
+// under its C name. `static` is never exported in either mode; `export_name`
+// always overrides the C name.
+//
+// #152: those symbol-table exports are listed as link-only, and the linker
+// drops them from the final module, so a linked module exports only its
+// interface. The listing is checked here; the dropping in link_exports_test.
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -32,6 +35,8 @@ static int failures = 0;
                                     __FILE__, __LINE__); ++failures; }        \
     } while (0)
 
+static std::vector<std::string> lastLinkOnly;
+
 static WasmVM::WasmModule compile_mode(const std::string& src,
                                        const std::string& fname,
                                        CompileMode mode) {
@@ -49,6 +54,7 @@ static WasmVM::WasmModule compile_mode(const std::string& src,
     ModuleCodegen codegen(sem);
     codegen.setCompileMode(mode);
     auto m = codegen.generate(tu);
+    lastLinkOnly = codegen.getLinkOnlyExports();
     std::remove(fname.c_str());
     return m;
 }
@@ -68,6 +74,13 @@ static bool has_export(const WasmVM::WasmModule& m, const std::string& name) {
         if (ex.name == name && ex.desc == WasmVM::WasmExport::DescType::func) {
             return true;
         }
+    }
+    return false;
+}
+
+static bool is_link_only(const std::string& name) {
+    for (const auto& n : lastLinkOnly) {
+        if (n == name) return true;
     }
     return false;
 }
@@ -138,6 +151,32 @@ int main() {
                "export_name overrides C name (linkable)");
         EXPECT(!has_export(m, "foo"),
                "export_name overrides — foo (C name) not exported (linkable)");
+    }
+
+    // #152: only the symbol-table exports are link-only. An export_name /
+    // visibility("default") export and `main` are the interface; visibility
+    // ("hidden") and a plain function are symbol table; so is an object's
+    // address-global.
+    {
+        auto m = compile_linkable(
+            "int plain(void) { return 1; }\n"
+            "__attribute__((visibility(\"hidden\"))) int hid(void) { return 2; }\n"
+            "__attribute__((visibility(\"default\"))) int vis(void) { return 3; }\n"
+            "__attribute__((export_name(\"named\"))) int foo(void) { return 4; }\n"
+            "int obj = 5;\n"
+            "int main(void) { return 0; }\n",
+            "tmp_152_link_only.c");
+        EXPECT(has_export(m, "plain") && is_link_only("plain"),
+               "plain function exported and link-only (linkable)");
+        EXPECT(has_export(m, "hid") && is_link_only("hid"),
+               "visibility(\"hidden\") exported and link-only (linkable)");
+        EXPECT(is_link_only("obj"), "object address-global is link-only");
+        EXPECT(has_export(m, "vis") && !is_link_only("vis"),
+               "visibility(\"default\") is interface, not link-only");
+        EXPECT(has_export(m, "named") && !is_link_only("named"),
+               "export_name is interface, not link-only");
+        EXPECT(has_export(m, "main") && !is_link_only("main"),
+               "main is interface, not link-only");
     }
 
     if (failures == 0) {

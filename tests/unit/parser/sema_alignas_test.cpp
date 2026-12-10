@@ -44,9 +44,9 @@ static int run_case(const std::string &src, const std::string &expect_substr, bo
 
 int main() {
     struct Case { std::string src; std::string expect; bool present; } cases[] = {
-        { "extern int x _Alignas(8);\nint x;\n", "", false },
-        { "extern int y _Alignas(4+4);\nint y;\n", "", false },
-        { "struct S { double d; }; extern int z _Alignas(_Alignof(S)); int z;\n", "", false }
+        { "extern _Alignas(8) int x;\n_Alignas(8) int x;\n", "", false },
+        { "extern _Alignas(4+4) int y;\n_Alignas(4+4) int y;\n", "", false },
+        { "struct S { double d; }; extern _Alignas(_Alignof(struct S)) int z; _Alignas(_Alignof(struct S)) int z;\n", "", false }
     };
 
     for (auto &c : cases) {

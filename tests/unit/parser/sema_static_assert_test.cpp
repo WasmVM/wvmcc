@@ -112,10 +112,12 @@ int main() {
         { "_Static_assert((1 ? 5 : 1 / 0) == 5, \"?: chooses one arm\");\n", "" },
         // A non-short-circuited division by zero is still not a constant.
         { "_Static_assert((1 / 0) == 0, \"div-by-zero rejected\");\n", "_Static_assert requires an integer constant expression" },
-        // Floating-constant relational folding (wvmcc relaxation of 6.6p6).
-        { "_Static_assert(1.0 + 2.22e-16 > 1.0, \"float arithmetic + compare\");\n", "" },
-        { "_Static_assert(0.5F > 0, \"float vs int compare\");\n", "" },
-        { "_Static_assert(1.0 > 2.0, \"false float compare fails\");\n", "static assertion failed" },
+        // #280: a comparison of floating operands is not an integer constant
+        // expression (6.6p6: a floating constant only as the immediate operand
+        // of a cast to an integer type), whatever its value.
+        { "_Static_assert(1.0 + 2.22e-16 > 1.0, \"float arithmetic + compare\");\n", "_Static_assert requires an integer constant expression" },
+        { "_Static_assert(0.5F > 0, \"float vs int compare\");\n", "_Static_assert requires an integer constant expression" },
+        { "_Static_assert(1.0 > 2.0, \"false float compare fails\");\n", "_Static_assert requires an integer constant expression" },
         // Enumeration constant inside a block-scope constant expression resolves
         // (folding is allowed in a required constant-expression context).
         { "enum { EA = 13 }; void f(void) { _Static_assert(EA == 13, \"enum in block ICE\"); }\n", "" },

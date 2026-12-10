@@ -32,6 +32,16 @@ static int run(const std::string& cmd) {
     return (rc == -1) ? 127 : (rc >> 8);
 }
 
+// Run `cmd`, capturing stdout and stderr together into `out`.
+static int run_capture(const std::string& cmd, std::string& out) {
+    std::FILE* p = ::popen((cmd + " 2>&1").c_str(), "r");
+    if (!p) return 127;
+    char buf[512];
+    while (std::size_t n = std::fread(buf, 1, sizeof buf, p)) out.append(buf, n);
+    int st = ::pclose(p);
+    return (st == -1) ? 127 : (st >> 8);
+}
+
 int main() {
     std::string exe = locate_wvmcc();
     if (exe.empty()) {
@@ -85,6 +95,28 @@ int main() {
     // -lc with -c parses cleanly (library is collected, no link runs).
     if (run(exe + " -c -lc " + src + " -o " + out + " 2>&1 >/dev/null") != 0) {
         std::cerr << "FAIL: -c -lc rejected\n"; ++failures;
+    }
+
+    // #150: -c asks for a linkable object, -ffreestanding for a self-contained
+    // module with no link step. Given both, the driver used to drop -c silently
+    // and write a freestanding module under the object's name. It must refuse
+    // the combination and write nothing.
+    {
+        const std::string obj = "cli_flags_out.o";
+        std::remove(obj.c_str());
+        std::string err;
+        int rc = run_capture(exe + " -c -ffreestanding " + src + " -o " + obj, err);
+        if (rc == 0 || err.find("-c cannot be used with -ffreestanding") == std::string::npos) {
+            std::cerr << "FAIL: -c -ffreestanding accepted (rc=" << rc << ")\n"
+                      << err << "\n";
+            ++failures;
+        }
+        if (std::FILE* f = std::fopen(obj.c_str(), "r")) {
+            std::fclose(f);
+            std::cerr << "FAIL: -c -ffreestanding wrote " << obj << "\n";
+            ++failures;
+            std::remove(obj.c_str());
+        }
     }
 
     std::remove(src.c_str());

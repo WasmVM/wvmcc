@@ -99,6 +99,10 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
         // member (`struct node *next`) must NOT recurse, or self-referential
         // types would loop forever.
         const wvmcc::parser::StructOrUnionSpecifier* structBaseSu = nullptr;
+        // #301: a typedef-name base (one the parser did not rewrite to simple
+        // specifiers: an array, struct, union, enum or pointer typedef) is
+        // sized, like a struct base, per declarator for an embedded member.
+        bool typedefBase = false;
 
         if (!specifiers.typeSpecifiers.empty()) {
             const auto& typeSpec = specifiers.typeSpecifiers[0];
@@ -130,6 +134,10 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
                 structBaseSu = typeSpec.su.get();
                 memberSize = 8;       // pointer-member default
                 memberAlignment = 8;
+            } else if (typeSpec.kind == wvmcc::parser::DeclarationSpecifiers::TypeSpecifier::Kind::TypedefName) {
+                typedefBase = true;
+                memberSize = 8;       // pointer-member default
+                memberAlignment = 8;
             } else {
                 memberSize = 8;
                 memberAlignment = 8;
@@ -139,9 +147,17 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
             memberAlignment = 8;
         }
 
+        // #169: a member's _Alignas raises its alignment (6.7.5p6, p7; strictest
+        // wins), using the same value as the translation-time layout
+        // (ConstExprEvaluator), so run-time and constant sizeof/_Alignof/offsetof
+        // agree. Bit-fields cannot carry _Alignas (6.7.5p2).
+        const size_t memberAlignas =
+            (size_t)std::max(0LL, wvmcc::parser::ConstExprEvaluator::declaredAlignment(specifiers));
+
         // Place an ordinary (non-bit-field) field: close any open bit unit,
         // align to a byte boundary, advance.
         auto placeField = [&](const std::string& name, size_t sz, size_t al) {
+            al = std::max(al, memberAlignas);
             size_t fieldOffset;
             if (isUnion) {
                 fieldOffset = 0;
@@ -196,6 +212,9 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
             // value, so use its true size. C 6.7.2.1p13: its members are members
             // of the containing struct/union, so hoist their offsets in (shifted
             // by the anonymous member's base) so getFieldOffset resolves them.
+            // #224: hoist their bit-field placements too, so getFieldBitInfo
+            // finds them; a placement is relative to its storage unit, whose
+            // offset is the hoisted one, so it carries over unchanged.
             size_t sz = memberSize, al = memberAlignment;
             if (structBaseSu) {
                 StructLayout sub = computeLayout(*structBaseSu);
@@ -204,6 +223,8 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
                 size_t base = placeField("", sz, al);
                 for (const auto& [n, off] : sub.fieldOffsets)
                     if (!n.empty()) layout.fieldOffsets.emplace_back(n, base + off);
+                for (const auto& [n, bi] : sub.bitFields)
+                    if (!n.empty()) layout.bitFields.emplace_back(n, bi);
             } else {
                 placeField("", sz, al);
             }
@@ -232,6 +253,9 @@ StructLayout LayoutEngine::computeLayout(const wvmcc::parser::StructOrUnionSpeci
                         StructLayout sub = computeLayout(*structBaseSu);
                         sz = sub.byteSize ? sub.byteSize : 1;
                         al = sub.byteAlignment;
+                        if (sd.declarator) applyDeclaratorToLayout(sd.declarator, sz, al); // array multiplier
+                    } else if (typedefBase && !isPointer && typedefSizer_
+                               && typedefSizer_(specifiers, sz, al)) {
                         if (sd.declarator) applyDeclaratorToLayout(sd.declarator, sz, al); // array multiplier
                     } else if (sd.declarator) {
                         applyDeclaratorToLayout(sd.declarator, sz, al);
@@ -284,17 +308,6 @@ void LayoutEngine::cacheLayout(const wvmcc::parser::StructOrUnionSpecifier* stru
     if (structSpec != nullptr) {
         layoutCache_[structSpec] = layout;
     }
-}
-
-size_t LayoutEngine::computeFieldOffset(const std::vector<wvmcc::parser::StructMember>& members, 
-                                        size_t currentOffset, 
-                                        const wvmcc::parser::StructMember& member,
-                                        size_t* maxAlignment) {
-    // This is a simplified implementation - in a real system, this would be more complex
-    // and handle bit-fields, padding, etc.
-    
-    // For now, we'll just return the current offset (this is a placeholder)
-    return currentOffset;
 }
 
 } // namespace wvmcc::codegen

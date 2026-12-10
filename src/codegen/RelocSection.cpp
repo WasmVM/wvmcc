@@ -61,17 +61,51 @@ void emitCustomSection(std::ostream& os, const std::string& name,
 
 } // namespace
 
-// NOTE (LANG-6.6-06): address-constant pointers baked into data segments
-// (ModuleCodegen::getDataSegDataRelocs / getDataSegFuncPtrRelocs) are NOT yet
-// serialized here. The single-invocation driver path carries them straight to
-// the linker via LinkInput::InMemoryModule, so `wvmcc a.c b.c -lc -o out` and
-// the standard suite work. Separately-compiled objects (`-c` then link from
-// disk/archive) would need reloc.DATAPTR / reloc.DATAFP custom sections plus
-// matching ArchiveReader parsing; deferred until a `-c` workflow exercises
-// file-scope address-constant initializers (libc currently uses none).
+// LANG-6.6-06 / #164: address-constant pointers baked into data segments
+// (ModuleCodegen::getDataSegDataRelocs / getDataSegFuncPtrRelocs) travel in
+// reloc.DATAPTR / reloc.DATAFP, so an object linked from disk or an archive is
+// rebased like a TU compiled in the same invocation. Both sections share
+// reloc.FUNCPTR's layout: section_index (0), count, then (data segment index,
+// byte offset within that segment) pairs.
+static void emitDataSegRelocSection(std::ostream& os, const std::string& name,
+                                    const std::vector<ModuleCodegen::DataSegReloc>& sites) {
+    if (sites.empty()) return;
+    std::vector<uint8_t> body;
+    writeU(body, 0);                      // section_index = 0
+    writeU(body, sites.size());
+    for (const auto& s : sites) {
+        writeU(body, s.dataIndex);
+        writeU(body, s.byteOffset);
+    }
+    emitCustomSection(os, name, body);
+}
+
+// #220: reloc.DATASYM — data-segment sites that hold the address of an
+// object another input defines (docs/object-format.md): version, count, then
+// (data segment index, byte offset within that segment, symbol name). Not
+// written when there are no such sites.
+static void emitDataSymRelocSection(std::ostream& os,
+                                    const std::vector<ModuleCodegen::DataSegSymReloc>& sites) {
+    if (sites.empty()) return;
+    std::vector<uint8_t> body;
+    writeU(body, 1);                      // version
+    writeU(body, sites.size());
+    for (const auto& s : sites) {
+        writeU(body, s.dataIndex);
+        writeU(body, s.byteOffset);
+        writeBytes(body, s.name);
+    }
+    emitCustomSection(os, "reloc.DATASYM", body);
+}
+
 void appendRelocSections(std::ostream& os, const ModuleCodegen& cg) {
     const auto& syms  = cg.getDataSymbols();
     const auto& relocs = cg.getRelocations();
+
+    // Data-segment sites go out whether or not the code has any relocations.
+    emitDataSegRelocSection(os, "reloc.DATAPTR", cg.getDataSegDataRelocs());
+    emitDataSegRelocSection(os, "reloc.DATAFP", cg.getDataSegFuncPtrRelocs());
+    emitDataSymRelocSection(os, cg.getDataSegSymRelocs());
 
     // Skip entirely when there's nothing to record — keeps default-mode
     // hello-world modules from accumulating empty sections.
@@ -119,6 +153,61 @@ void appendRelocSections(std::ostream& os, const ModuleCodegen& cg) {
             emitCustomSection(os, "reloc.FUNCPTR", body);
         }
     }
+}
+
+void appendLinkOnlyExportsSection(std::ostream& os, const ModuleCodegen& cg) {
+    const auto& names = cg.getLinkOnlyExports();
+    if (names.empty()) return;
+    std::vector<uint8_t> body;
+    writeU(body, names.size());
+    for (const auto& n : names) writeBytes(body, n);
+    emitCustomSection(os, "wvmcc.link-only-exports", body);
+}
+
+void appendDataAlignSection(std::ostream& os, const ModuleCodegen& cg) {
+    const size_t align = cg.getDataMaxAlign();
+    if (align <= 8) return;
+    std::vector<uint8_t> body;
+    writeU(body, align);
+    emitCustomSection(os, "wvmcc.data-align", body);
+}
+
+void appendFramesSection(std::ostream& os, const ModuleCodegen& cg) {
+    const auto& frames = cg.getFrames();
+    if (frames.empty()) return;
+    size_t count = 0;
+    for (const auto& [func, funcFrames] : frames) count += funcFrames.size();
+    std::vector<uint8_t> body;
+    writeU(body, 1);                  // version
+    writeU(body, count);
+    // wvmcc#344: one entry per frame; a function with several repeats its index.
+    for (const auto& [func, funcFrames] : frames) {
+        for (const auto& frame : funcFrames) {
+            writeU(body, func);
+            writeU(body, frame.framePointerLocal);
+            writeU(body, frame.frameSize);
+            writeU(body, frame.objects.size());
+            for (const auto& [offset, size] : frame.objects) {
+                writeU(body, offset);
+                writeU(body, size);
+            }
+        }
+    }
+    emitCustomSection(os, "wvmcc.frames", body);
+}
+
+void appendSignaturesSection(std::ostream& os,
+                             const std::vector<wvmcc::link::SignatureRecord>& records) {
+    if (records.empty()) return;
+    std::vector<uint8_t> body;
+    writeU(body, 1);   // version
+    writeU(body, records.size());
+    for (const auto& record : records) {
+        body.push_back((uint8_t)record.kind);
+        writeBytes(body, record.name);
+        writeBytes(body, record.signature);
+    }
+    emitCustomSection(os, "wvmcc.signatures", body);
 }
 
 } // namespace wvmcc::codegen

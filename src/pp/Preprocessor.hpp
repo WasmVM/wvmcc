@@ -33,6 +33,20 @@ public:
     void addSystemIncludePath(const std::string& path) { systemIncludePaths.push_back(path); }
     void setSysroot(const std::string& path) { sysroot = path; }
     void clearIncludePaths() { includePaths.clear(); }
+
+    // Command-line macro definitions (#129). `-D spec` takes the same text
+    // that follows `#define`, with the first `=` standing for the space:
+    // NAME, NAME=value, NAME(params)=body; a bare NAME defines it as 1.
+    // `-U name` is `#undef name`. They are applied in the order given, after
+    // the predefined macros, when the primary file is opened — so they are
+    // visible from its first line and never re-run for an #include.
+    void addCommandLineDefine(const std::string& spec) { commandLineMacros_.push_back({true, spec}); }
+    void addCommandLineUndef(const std::string& name) { commandLineMacros_.push_back({false, name}); }
+    // 6.10.8.1p1: __STDC_HOSTED__ is 1 for a hosted implementation, 0 for a
+    // freestanding one (#172). wvmcc's default (Linkable) mode, which links the
+    // bundled libc, is hosted; -ffreestanding, which links none, is not.
+    // Applied with the other predefined macros when the primary file is opened.
+    void setHosted(bool hosted) { hosted_ = hosted; }
     const std::vector<std::string>& getIncludePaths() const { return includePaths; }
     const std::vector<std::string>& getSystemIncludePaths() const { return systemIncludePaths; }
     const std::string& getSysroot() const { return sysroot; }
@@ -54,6 +68,9 @@ private:
     std::unordered_set<std::string> pragmaOnceFiles{}; // pragma once tracking
     std::vector<Diagnostic> diagnostics{};
     MacroTable macroTable{};
+    std::vector<std::pair<bool, std::string>> commandLineMacros_{}; // {isDefine, text}
+    bool hosted_{true};                                // __STDC_HOSTED__ (#172)
+    void applyCommandLineMacros();
 
     // --- Include parsing & execution helpers --------------------------------
     // Parse-only: parse an #include payload (after the 'include' identifier).
@@ -109,8 +126,6 @@ private:
 
     // #if / #ifdef / #ifndef / #elif / #else / #endif handling (parsers)
     bool handleIfDirective(Tokenizer& tokenizer, const std::vector<PPToken>& tokens);
-    bool handleIfdefDirective(const std::string& macroName);
-    bool handleIfndefDirective(const std::string& macroName);
     bool handleElifDirective(Tokenizer& tokenizer, const std::vector<PPToken>& tokens);
     bool handleElseDirective();
     bool handleEndifDirective();
@@ -123,7 +138,7 @@ private:
 
     // Helpers for pragma parsing
     bool isPragmaOnceDirective(const std::vector<PPToken>& tokens);
-    bool isStdcFpContractDirective(const std::vector<PPToken>& tokens);
+    bool isStdcStandardPragmaDirective(const std::vector<PPToken>& tokens);
     std::string buildPragmaContent(const std::vector<PPToken>& tokens);
     void trimTrailingWhitespace(std::string& content);
 
@@ -198,7 +213,6 @@ private:
     // #elif/#else when re-activating a branch, so the re-activated branch
     // still respects an inactive parent block.
     bool checkParentActiveState();
-    void consumeToEndOfLine(Tokenizer& tokenizer);
 
     // --- Streaming implementation details -----------------------------------
     struct FileCtx {
@@ -236,7 +250,6 @@ private:
     // 6.4.2.1p3 / 6.4.3p2: diagnose UCNs in an identifier's spelling that name
     // a disallowed code point or a character not allowed in identifiers.
     void checkIdentifierUCNs(const PPToken& tok);
-    void skipToEndOfLineTokensFromTokenizer(Tokenizer& tz);
     // Helpers to push tokens into the output buffer while performing Phase 6
     // adjacent string literal concatenation when applicable.
     void pushTokenBackWithConcat(const PPToken& tok);

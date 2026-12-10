@@ -1,9 +1,13 @@
 #include <cstdint>
 #include "ModuleMerge.hpp"
+#include "../WasmTypes.hpp"
 
+#include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -27,19 +31,6 @@ struct ImportKeyHash {
     }
 };
 
-// Equality for FuncType (used for dedup).
-bool sameFuncType(const WasmVM::FuncType& a, const WasmVM::FuncType& b) {
-    return a.params == b.params && a.results == b.results;
-}
-
-WasmVM::index_t internType(WasmVM::WasmModule& out, const WasmVM::FuncType& t) {
-    for (WasmVM::index_t i = 0; i < (WasmVM::index_t)out.types.size(); ++i) {
-        if (sameFuncType(out.types[i], t)) return i;
-    }
-    out.types.push_back(t);
-    return (WasmVM::index_t)(out.types.size() - 1);
-}
-
 // State tracked across calls to mergeOne — lets us dedup imports against
 // previously merged modules.
 struct DedupState {
@@ -48,6 +39,7 @@ struct DedupState {
     std::unordered_map<ImportKey, WasmVM::index_t, ImportKeyHash> globalImports;
     std::unordered_map<ImportKey, WasmVM::index_t, ImportKeyHash> memImports;
     std::unordered_map<ImportKey, WasmVM::index_t, ImportKeyHash> tableImports;
+    std::unordered_map<ImportKey, WasmVM::index_t, ImportKeyHash> tagImports;
 
     // Running counts within the output's index spaces (imports first, then
     // defs). These let us assign new indices as imports/defs are appended.
@@ -55,6 +47,7 @@ struct DedupState {
     WasmVM::index_t globalImportCount = 0;
     WasmVM::index_t memImportCount    = 0;
     WasmVM::index_t tableImportCount  = 0;
+    WasmVM::index_t tagImportCount    = 0;
 
     // Whether any merged module set the start section.
     bool startSet = false;
@@ -123,14 +116,18 @@ uint64_t dataSegOffset(const WasmVM::WasmData& d) {
 // of its own funcs/globals/exports are appended.
 void shiftExistingDefRefs(WasmVM::WasmModule& out,
                           WasmVM::index_t funcThreshold, WasmVM::index_t funcDelta,
-                          WasmVM::index_t globalThreshold, WasmVM::index_t globalDelta) {
+                          WasmVM::index_t globalThreshold, WasmVM::index_t globalDelta,
+                          WasmVM::index_t tagThreshold, WasmVM::index_t tagDelta) {
     namespace Op = WasmVM::Opcode;
-    if (funcDelta == 0 && globalDelta == 0) return;
+    if (funcDelta == 0 && globalDelta == 0 && tagDelta == 0) return;
     auto bumpFunc = [&](WasmVM::index_t& idx) {
         if (funcDelta && idx >= funcThreshold) idx += funcDelta;
     };
     auto bumpGlobal = [&](WasmVM::index_t& idx) {
         if (globalDelta && idx >= globalThreshold) idx += globalDelta;
+    };
+    auto bumpTag = [&](WasmVM::index_t& idx) {
+        if (tagDelta && idx >= tagThreshold) idx += tagDelta;
     };
     auto bumpConst = [&](WasmVM::ConstInstr& c) {
         std::visit([&](auto& v) {
@@ -153,6 +150,20 @@ void shiftExistingDefRefs(WasmVM::WasmModule& out,
                     if (auto* oi = std::get_if<WasmVM::WasmInstr::OneIdx>(&instr.imm))
                         bumpGlobal(oi->index);
                     break;
+                case Op::Throw:
+                    if (auto* oi = std::get_if<WasmVM::WasmInstr::OneIdx>(&instr.imm))
+                        bumpTag(oi->index);
+                    break;
+                case Op::Try_table:
+                    if (auto* tt = std::get_if<WasmVM::WasmInstr::TryTab>(&instr.imm)) {
+                        for (auto& c : tt->catches) {
+                            const bool hasTag =
+                                c.kind == WasmVM::Instr::TryCatchEntry::Catch ||
+                                c.kind == WasmVM::Instr::TryCatchEntry::CatchRef;
+                            if (hasTag) bumpTag(c.tag_idx);
+                        }
+                    }
+                    break;
                 default: break;
             }
         }
@@ -160,11 +171,38 @@ void shiftExistingDefRefs(WasmVM::WasmModule& out,
     for (auto& ex : out.exports) {
         if (ex.desc == WasmVM::WasmExport::DescType::func) bumpFunc(ex.index);
         else if (ex.desc == WasmVM::WasmExport::DescType::global) bumpGlobal(ex.index);
+        else if (ex.desc == WasmVM::WasmExport::DescType::tag) bumpTag(ex.index);
     }
     for (auto& e : out.elems)
         for (auto& entry : e.elemlist) bumpConst(entry);
     for (auto& g : out.globals) bumpConst(g.init);
     if (out.start.has_value()) bumpFunc(*out.start);
+}
+
+// #339: the name an input's name section gives index `index` of one of its
+// index spaces, if any.
+std::optional<std::string> nameAt(const std::map<WasmVM::index_t, std::string>& names,
+                                  WasmVM::index_t index) {
+    auto it = names.find(index);
+    if (it == names.end()) return std::nullopt;
+    return it->second;
+}
+
+// #339: set entry `pos` of one of LinkContext::DefinedNames' vectors, padding
+// with "no name" up to it.
+template <typename T>
+void setAt(std::vector<T>& v, size_t pos, T value) {
+    if (v.size() <= pos) v.resize(pos + 1);
+    v[pos] = std::move(value);
+}
+
+// How many imports of the kind whose descriptor is `Desc` `m` has.
+template <typename Desc>
+WasmVM::index_t importCount(const WasmVM::WasmModule& m) {
+    WasmVM::index_t n = 0;
+    for (const auto& imp : m.imports)
+        if (std::holds_alternative<Desc>(imp.desc)) ++n;
+    return n;
 }
 
 } // anonymous namespace
@@ -263,11 +301,37 @@ void remapInstr(WasmVM::WasmInstr& instr, const Remap& r) {
         // (only set for value-result blocks; wvmcc never emits one today).
         case Op::Block:
         case Op::Loop:
-        case Op::If:
-        case Op::Try_table: {
+        case Op::If: {
             if (auto* bt = std::get_if<WasmVM::WasmInstr::BlockType>(&instr.imm)) {
                 if (bt->type.has_value() && *bt->type < r.type.size()) {
                     bt->type = r.type[*bt->type];
+                }
+            }
+            break;
+        }
+
+        // throw: a tag index.
+        case Op::Throw:
+            remapOneIdx(r.tag);
+            break;
+
+        // try_table carries its own immediate — a block type plus the catch
+        // clauses — not the plain BlockType the other block instructions use,
+        // so it needs its own case. Both index spaces appear in it: the block
+        // type is a type index, and every catch / catch_ref names a tag.
+        // (catch_all / catch_all_ref carry no tag.)
+        case Op::Try_table: {
+            if (auto* tt = std::get_if<WasmVM::WasmInstr::TryTab>(&instr.imm)) {
+                if (tt->type.has_value() && *tt->type < r.type.size()) {
+                    tt->type = r.type[*tt->type];
+                }
+                for (auto& c : tt->catches) {
+                    const bool hasTag =
+                        c.kind == WasmVM::Instr::TryCatchEntry::Catch ||
+                        c.kind == WasmVM::Instr::TryCatchEntry::CatchRef;
+                    if (hasTag && c.tag_idx < r.tag.size()) {
+                        c.tag_idx = r.tag[c.tag_idx];
+                    }
                 }
             }
             break;
@@ -288,14 +352,37 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
               const std::vector<DataPtrSite>& dataRelocs,
               const std::vector<DataPtrSite>& funcPtrRelocs,
               const std::vector<DataSegPtrSite>& dataSegDataRelocs,
-              const std::vector<DataSegPtrSite>& dataSegFuncPtrRelocs) {
+              const std::vector<DataSegPtrSite>& dataSegFuncPtrRelocs,
+              uint64_t dataAlign,
+              const std::vector<DataSegSymSite>& dataSegSymRelocs,
+              const std::vector<FrameRecord>& frames) {
     auto& out = ctx.output;
     DedupState& ds = dedupFor(ctx);
+
+    // Every type-section entry must be a plain function type. WasmVM v1.5's
+    // type section can also hold struct and array composites, supertypes and
+    // explicit recursion groups (the GC proposal); wvmcc emits none of those,
+    // and every index translation below reads `.func()`, which throws on any
+    // other shape. Refuse such an input by name rather than letting it through.
+    for (WasmVM::index_t i = 0; i < (WasmVM::index_t)in.types.size(); ++i) {
+        if (!wvmcc::isPlainFuncType(in.types[i])) {
+            ctx.error(origin + ": type " + std::to_string(i) +
+                      " is not a plain function type (struct, array, subtype or "
+                      "recursion group) — not a wvmcc object");
+            return;
+        }
+    }
+    if (!in.recs.empty()) {
+        ctx.error(origin + ": type section declares an explicit recursion group "
+                           "— not a wvmcc object");
+        return;
+    }
 
     // Import counts before this module — used to shift already-merged
     // definitions up by however many new imports this module introduces.
     const WasmVM::index_t oldFuncImports   = ds.funcImportCount;
     const WasmVM::index_t oldGlobalImports = ds.globalImportCount;
+    const WasmVM::index_t oldTagImports    = ds.tagImportCount;
 
     // ---- M2-L8: choose this TU's data rebase delta ----
     // Each TU emits its data starting at offset 8, so without rebasing they
@@ -304,6 +391,13 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
     // to the i64.const data pointers in its code (via `dataRelocs`).
     uint64_t dataDelta = 0;
     uint64_t tuMin = UINT64_MAX, tuMax = 0;
+    // #169: the alignment must be a power of two; anything else is a corrupt
+    // `wvmcc.data-align` section, refused by name rather than guessed at.
+    if (dataAlign == 0 || (dataAlign & (dataAlign - 1)) != 0) {
+        ctx.error(origin + ": wvmcc.data-align section holds " +
+                  std::to_string(dataAlign) + ", which is not a power of two");
+        return;
+    }
     {
         bool hasData = false;
         auto note = [&](uint64_t lo, uint64_t hi) {
@@ -342,7 +436,13 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
             } else {
                 uint64_t newBase = (ds.dataTop + 7u) & ~uint64_t{7};
                 dataDelta = newBase - tuMin;
-                ds.dataTop = newBase + (tuMax - tuMin);
+                // #169: a TU holding data aligned above 8 moves by a multiple
+                // of that alignment, so its objects keep the addresses' low
+                // bits they were given inside the TU. (Unsigned wrap keeps this
+                // right when dataTop < tuMin, since dataAlign is a power of two.)
+                if (dataAlign > 8)
+                    dataDelta = (ds.dataTop - tuMin + dataAlign - 1) & ~(dataAlign - 1);
+                ds.dataTop = tuMax + dataDelta;
             }
         }
     }
@@ -376,7 +476,7 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
                           "' references out-of-range type index");
                 return;
             }
-            WasmVM::index_t outTypeIdx = internType(out, in.types[inTypeIdx]);
+            WasmVM::index_t outTypeIdx = wvmcc::internFuncType(out, in.types[inTypeIdx].func());
             WasmVM::WasmImport newImp = imp;
             newImp.desc = outTypeIdx;
             out.imports.push_back(std::move(newImp));
@@ -413,16 +513,43 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
             WasmVM::index_t outIdx = ds.tableImportCount++;
             ds.tableImports[key] = outIdx;
             r.table.push_back(outIdx);
+        } else if (std::holds_alternative<WasmVM::TagType>(imp.desc)) {
+            auto it = ds.tagImports.find(key);
+            if (it != ds.tagImports.end()) {
+                r.tag.push_back(it->second);
+                continue;
+            }
+            // A tag import names a type the same way a function import does,
+            // so its typeidx is interned into the output's type section.
+            WasmVM::index_t inTypeIdx =
+                std::get<WasmVM::TagType>(imp.desc).typeidx;
+            if (inTypeIdx >= in.types.size()) {
+                ctx.error(origin + ": tag import '" + imp.module + "." +
+                          imp.name + "' references out-of-range type index");
+                return;
+            }
+            WasmVM::WasmImport newImp = imp;
+            newImp.desc = WasmVM::TagType{
+                wvmcc::internFuncType(out, in.types[inTypeIdx].func())};
+            out.imports.push_back(std::move(newImp));
+            WasmVM::index_t outIdx = ds.tagImportCount++;
+            ds.tagImports[key] = outIdx;
+            r.tag.push_back(outIdx);
+        } else {
+            ctx.error(origin + ": import '" + imp.module + "." + imp.name +
+                      "' has an unrecognized descriptor kind");
+            return;
         }
     }
 
     // ---- Re-index prior definitions for any imports just added ----
-    // New func/global imports occupy slots before all defined funcs/globals,
-    // so every reference in the already-merged output to a definition shifts
-    // up by the count of imports this module introduced.
+    // New func/global/tag imports occupy slots before all defined
+    // funcs/globals/tags, so every reference in the already-merged output to a
+    // definition shifts up by the count of imports this module introduced.
     shiftExistingDefRefs(out,
                          oldFuncImports,   ds.funcImportCount   - oldFuncImports,
-                         oldGlobalImports, ds.globalImportCount - oldGlobalImports);
+                         oldGlobalImports, ds.globalImportCount - oldGlobalImports,
+                         oldTagImports,    ds.tagImportCount    - oldTagImports);
 
     // ---- Types: dedupe ----
     // Build typeRemap separately from import path so internal type uses are
@@ -430,7 +557,29 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
     // they reference — but only for the imports themselves. We still need
     // a full input-typeIdx → output-typeIdx mapping for function bodies.
     for (size_t i = 0; i < in.types.size(); ++i) {
-        r.type.push_back(internType(out, in.types[i]));
+        r.type.push_back(wvmcc::internFuncType(out, in.types[i].func()));
+    }
+
+    // ---- Tags: append defined tags ----
+    // A tag definition is just the index of its type. This has to happen after
+    // the type remap above (it needs r.type) and before the function bodies are
+    // walked below, because a `throw` or a `try_table` catch in this TU's own
+    // code names a tag defined here.
+    {
+        const WasmVM::index_t prevDefinedTagCount =
+            (WasmVM::index_t)out.tags.size();
+        for (size_t i = 0; i < in.tags.size(); ++i) {
+            if (in.tags[i] >= r.type.size()) {
+                ctx.error(origin + ": tag " + std::to_string(i) +
+                          " references out-of-range type index");
+                return;
+            }
+            out.tags.push_back(r.type[in.tags[i]]);
+            setAt(ctx.definedNames.tags, out.tags.size() - 1,
+                  nameAt(in.names.tags, importCount<WasmVM::TagType>(in) + (WasmVM::index_t)i));
+            r.tag.push_back(ds.tagImportCount + prevDefinedTagCount +
+                            (WasmVM::index_t)i);
+        }
     }
 
     // ---- Linkable-mode invariants: no local memories / tables ----
@@ -451,7 +600,7 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
     {
         uint64_t inSlots = 0;
         for (const auto& t : in.tables) {
-            if (t.reftype != WasmVM::RefType::funcref) {
+            if (t.elemtype != WasmVM::ValueType(WasmVM::ValueType::funcref)) {
                 ctx.error(origin + ": linkable input defines a non-funcref table "
                                    "(unsupported)");
                 return;
@@ -464,7 +613,7 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
                 u.limits.min = (WasmVM::offset_t)(ds.slotTop + inSlots);
                 u.limits.max = std::nullopt;
                 u.limits.is64 = false;
-                u.reftype = WasmVM::RefType::funcref;
+                u.elemtype = WasmVM::ValueType(WasmVM::ValueType::funcref);
                 out.tables.push_back(u);
             } else {
                 out.tables[0].limits.min =
@@ -487,6 +636,7 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
     // M2-D linkable modules have zero defined globals. Defensive support
     // for future libc TUs that might add some.
     WasmVM::index_t prevDefinedGlobalCount = (WasmVM::index_t)out.globals.size();
+    const WasmVM::index_t inGlobalImports = importCount<WasmVM::GlobalType>(in);   // #339
     for (const auto& g : in.globals) {
         WasmVM::index_t outIdx =
             ds.globalImportCount + prevDefinedGlobalCount + (WasmVM::index_t)(r.global.size() - ds.globalImportCount);
@@ -499,6 +649,8 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
         if (auto* c = std::get_if<WasmVM::Instr::I64_const>(&copy.init)) {
             if (inTuData((uint64_t)c->value)) c->value += (WasmVM::i64_t)dataDelta;
         }
+        setAt(ctx.definedNames.globals, out.globals.size(),
+              nameAt(in.names.globals, inGlobalImports + (WasmVM::index_t)(&g - in.globals.data())));
         out.globals.push_back(std::move(copy));
         // Defined-global output index = number of global imports + position
         // in out.globals (already pushed → size - 1).
@@ -559,6 +711,20 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
                 }
             }
         }
+        // wvmcc#344: the function's frames move with it; its locals keep
+        // their indices, so the frame pointers do too.
+        for (const FrameRecord& fr : frames) {
+            if (fr.func == i) {
+                ctx.frames[(WasmVM::index_t)out.funcs.size()].push_back({fr, origin});
+            }
+        }
+        {   // #339
+            const WasmVM::index_t inFuncIdx = importCount<WasmVM::index_t>(in) + (WasmVM::index_t)i;
+            setAt(ctx.definedNames.funcs, out.funcs.size(), nameAt(in.names.funcs, inFuncIdx));
+            auto loc = in.names.locals.find(inFuncIdx);
+            setAt(ctx.definedNames.locals, out.funcs.size(),
+                  loc == in.names.locals.end() ? std::map<WasmVM::index_t, std::string>{} : loc->second);
+        }
         out.funcs.push_back(std::move(f));
     }
 
@@ -583,6 +749,18 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
         for (size_t i = 0; i < 8 && off + i < b.size(); ++i)
             b[off + i] = std::byte((v >> (8 * i)) & 0xFF);
     };
+    // #220: this input's reloc.DATASYM sites, by merged segment index; the
+    // values are filled in by applyDataSymbols once every input is merged.
+    const size_t dataBase = out.datas.size();
+    for (const auto& s : dataSegSymRelocs) {
+        if (s.dataIdx >= in.datas.size() ||
+            (size_t)s.byteOffset + 8 > in.datas[s.dataIdx].init.size()) {
+            ctx.error(origin + ": reloc.DATASYM site for '" + s.name +
+                      "' is outside its data segment");
+            return;
+        }
+        ctx.dataSymFixups.push_back({dataBase + s.dataIdx, s.byteOffset, s.name});
+    }
     for (size_t di = 0; di < in.datas.size(); ++di) {
         WasmVM::WasmData copy = in.datas[di];
         if (copy.mode.memidx.has_value()) {
@@ -605,6 +783,7 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
                 int64_t slot = v & kFuncPtrSlotMask;
                 writeI64(copy.init, boff, kFuncPtrTag | (slot + (int64_t)slotDelta));
             }
+        setAt(ctx.definedNames.datas, out.datas.size(), nameAt(in.names.datas, (WasmVM::index_t)di));   // #339
         out.datas.push_back(std::move(copy));
     }
 
@@ -656,6 +835,9 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
             case WasmVM::WasmExport::DescType::table:
                 if (copy.index < r.table.size()) copy.index = r.table[copy.index];
                 break;
+            case WasmVM::WasmExport::DescType::tag:
+                if (copy.index < r.tag.size()) copy.index = r.tag[copy.index];
+                break;
         }
         out.exports.push_back(std::move(copy));
     }
@@ -666,6 +848,46 @@ void mergeOne(LinkContext& ctx, const WasmVM::WasmModule& in,
         ctx.error(origin + ": linkable input has a start section; in linkable "
                            "mode start is synthesized by crt0 (M2-L6)");
         return;
+    }
+}
+
+// #220: fill each reloc.DATASYM site with the address of the object it names.
+// Runs after every input, archive members included, is merged and its data
+// rebased (phaseMerge), and before import resolution, the global-import check
+// and crt0, none of which move data segments. The defining input exports the
+// object's address-global under the object's name; its i64.const initializer
+// has been rebased with that input's data. A name no merged input defines as
+// a global is an undefined reference.
+void applyDataSymbols(LinkContext& ctx) {
+    auto& out = ctx.output;
+    if (ctx.dataSymFixups.empty()) return;
+    WasmVM::index_t globalImports = 0;
+    for (const auto& imp : out.imports)
+        if (std::holds_alternative<WasmVM::GlobalType>(imp.desc)) ++globalImports;
+    std::unordered_map<std::string, std::int64_t> addrOf;
+    for (const auto& ex : out.exports) {
+        if (ex.desc != WasmVM::WasmExport::DescType::global) continue;
+        if (ex.index < globalImports) continue;  // re-exported import: not a definition
+        size_t gi = (size_t)(ex.index - globalImports);
+        if (gi >= out.globals.size()) continue;
+        if (auto* c = std::get_if<WasmVM::Instr::I64_const>(&out.globals[gi].init))
+            addrOf[ex.name] = (std::int64_t)c->value;
+    }
+    std::unordered_set<std::string> reported;
+    for (const auto& f : ctx.dataSymFixups) {
+        auto it = addrOf.find(f.name);
+        if (it == addrOf.end()) {
+            if (reported.insert(f.name).second)
+                ctx.error("undefined reference to 'env." + f.name + "'");
+            continue;
+        }
+        auto& bytes = out.datas[f.dataIdx].init;
+        std::uint64_t v = 0;
+        for (size_t i = 0; i < 8; ++i)
+            v |= (std::uint64_t)(std::uint8_t)bytes[f.byteOffset + i] << (8 * i);
+        v += (std::uint64_t)it->second;
+        for (size_t i = 0; i < 8; ++i)
+            bytes[f.byteOffset + i] = std::byte((v >> (8 * i)) & 0xFF);
     }
 }
 

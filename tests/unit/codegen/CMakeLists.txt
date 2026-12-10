@@ -1,93 +1,110 @@
-set(SRC ${PROJECT_SOURCE_DIR}/src)
-
-set(CODEGEN_SRCS
-    ${SRC}/codegen/FunctionCodegen.cpp
-    ${SRC}/codegen/ModuleCodegen.cpp
-    ${SRC}/codegen/StartWrapper.cpp
-    ${SRC}/codegen/RelocSection.cpp
-    ${SRC}/codegen/TypeMap.cpp
-    ${SRC}/codegen/SymbolTable.cpp
-    ${SRC}/codegen/LayoutEngine.cpp
-    ${SRC}/codegen/AddressTakenAnalyzer.cpp
-    ${SRC}/codegen/GlobalDataAllocator.cpp
-    ${SRC}/codegen/TypeIndexCache.cpp
-    ${SRC}/parser/ASTVisitor.cpp
-    ${SRC}/parser/Semantic.cpp
-    ${SRC}/parser/ConstExprEval.cpp
-    ${SRC}/parser/ASTPrinter.cpp
-)
-
-set(CODEGEN_FRONTEND_SRCS ${CODEGEN_SRCS}
-    ${SRC}/parser/Lexer.cpp
-    ${SRC}/parser/Parser.cpp
-    ${SRC}/pp/Preprocessor.cpp
-    ${SRC}/pp/Tokenizer.cpp
-    ${SRC}/pp/MacroTable.cpp
-    ${SRC}/pp/ConstExprParser.cpp
-)
-
-add_executable(wvmcc-basic-codegen-test basic_codegen_test.cpp ${CODEGEN_SRCS})
+add_executable(wvmcc-basic-codegen-test basic_codegen_test.cpp)
 target_include_directories(wvmcc-basic-codegen-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-basic-codegen-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-basic-codegen-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-basic-codegen-test PRIVATE wvmcc_core)
 add_test(NAME basic-codegen COMMAND wvmcc-basic-codegen-test)
 
-add_executable(wvmcc-expression-emission-test expression_emission_test.cpp ${CODEGEN_SRCS})
+add_executable(wvmcc-expression-emission-test expression_emission_test.cpp)
 target_include_directories(wvmcc-expression-emission-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-expression-emission-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-expression-emission-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-expression-emission-test PRIVATE wvmcc_core)
 add_test(NAME expression-emission COMMAND wvmcc-expression-emission-test)
 
-add_executable(wvmcc-statement-emission-test statement_emission_test.cpp ${CODEGEN_SRCS})
+add_executable(wvmcc-statement-emission-test statement_emission_test.cpp)
 target_include_directories(wvmcc-statement-emission-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-statement-emission-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-statement-emission-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-statement-emission-test PRIVATE wvmcc_core)
 add_test(NAME statement-emission COMMAND wvmcc-statement-emission-test)
 
-add_executable(wvmcc-control-flow-test control_flow_test.cpp ${CODEGEN_SRCS})
+add_executable(wvmcc-control-flow-test control_flow_test.cpp)
 target_include_directories(wvmcc-control-flow-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-control-flow-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-control-flow-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-control-flow-test PRIVATE wvmcc_core)
 add_test(NAME control-flow COMMAND wvmcc-control-flow-test)
 
-add_executable(wvmcc-phase4-test phase4_test.cpp ${CODEGEN_SRCS})
-target_include_directories(wvmcc-phase4-test PRIVATE ${WASMVM_INCLUDE_DIR})
-target_link_directories(wvmcc-phase4-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-phase4-test PRIVATE ${WASMVM_LIBRARY})
-add_test(NAME phase4 COMMAND wvmcc-phase4-test)
+add_executable(wvmcc-bool-normalize-test bool_normalize_test.cpp)
+target_include_directories(wvmcc-bool-normalize-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-bool-normalize-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-bool-normalize-test PRIVATE wvmcc_core)
+add_test(NAME bool-normalize COMMAND wvmcc-bool-normalize-test)
 
-add_executable(wvmcc-import-attribute-test import_attribute_test.cpp ${CODEGEN_FRONTEND_SRCS})
+add_executable(wvmcc-import-attribute-test import_attribute_test.cpp)
 target_include_directories(wvmcc-import-attribute-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-import-attribute-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-import-attribute-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-import-attribute-test PRIVATE wvmcc_core)
 add_test(NAME import-attribute COMMAND wvmcc-import-attribute-test)
 
-add_executable(wvmcc-multimem-attribute-test multimem_attribute_test.cpp ${CODEGEN_FRONTEND_SRCS})
+add_executable(wvmcc-internal-linkage-import-test internal_linkage_import_test.cpp)
+target_include_directories(wvmcc-internal-linkage-import-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-internal-linkage-import-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-internal-linkage-import-test PRIVATE wvmcc_core)
+add_test(NAME internal-linkage-import COMMAND wvmcc-internal-linkage-import-test)
+
+add_executable(wvmcc-internal-linkage-export-test internal_linkage_export_test.cpp)
+target_include_directories(wvmcc-internal-linkage-export-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-internal-linkage-export-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-internal-linkage-export-test PRIVATE wvmcc_core)
+add_test(NAME internal-linkage-export COMMAND wvmcc-internal-linkage-export-test)
+
+add_executable(wvmcc-multimem-attribute-test multimem_attribute_test.cpp)
 target_include_directories(wvmcc-multimem-attribute-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-multimem-attribute-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-multimem-attribute-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-multimem-attribute-test PRIVATE wvmcc_core)
 add_test(NAME multimem-attribute COMMAND wvmcc-multimem-attribute-test)
 
-add_executable(wvmcc-start-wrapper-test start_wrapper_test.cpp ${CODEGEN_FRONTEND_SRCS})
+# #333: wvmcc_memspace(N) claims on struct and union types.
+add_executable(wvmcc-memspace-claim-test memspace_claim_test.cpp)
+target_include_directories(wvmcc-memspace-claim-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-memspace-claim-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-memspace-claim-test PRIVATE wvmcc_core)
+add_test(NAME memspace-claim COMMAND wvmcc-memspace-claim-test)
+
+# #162: __builtin_wvmcc_memory_size / __builtin_wvmcc_memory_grow.
+add_executable(wvmcc-memory-builtin-test memory_builtin_test.cpp)
+target_include_directories(wvmcc-memory-builtin-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-memory-builtin-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-memory-builtin-test PRIVATE wvmcc_core)
+add_test(NAME memory-builtin COMMAND wvmcc-memory-builtin-test)
+
+add_executable(wvmcc-start-wrapper-test start_wrapper_test.cpp)
 target_include_directories(wvmcc-start-wrapper-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-start-wrapper-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-start-wrapper-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-start-wrapper-test PRIVATE wvmcc_core)
 add_test(NAME start-wrapper COMMAND wvmcc-start-wrapper-test)
 
-add_executable(wvmcc-linkable-mode-test linkable_mode_test.cpp ${CODEGEN_FRONTEND_SRCS})
+add_executable(wvmcc-linkable-mode-test linkable_mode_test.cpp)
 target_include_directories(wvmcc-linkable-mode-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-linkable-mode-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-linkable-mode-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-linkable-mode-test PRIVATE wvmcc_core)
 add_test(NAME linkable-mode COMMAND wvmcc-linkable-mode-test)
 
-add_executable(wvmcc-export-visibility-test export_visibility_test.cpp ${CODEGEN_FRONTEND_SRCS})
+add_executable(wvmcc-export-visibility-test export_visibility_test.cpp)
 target_include_directories(wvmcc-export-visibility-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-export-visibility-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-export-visibility-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-export-visibility-test PRIVATE wvmcc_core)
 add_test(NAME export-visibility COMMAND wvmcc-export-visibility-test)
 
-add_executable(wvmcc-reloc-section-test reloc_section_test.cpp ${CODEGEN_FRONTEND_SRCS})
+add_executable(wvmcc-reloc-section-test reloc_section_test.cpp)
 target_include_directories(wvmcc-reloc-section-test PRIVATE ${WASMVM_INCLUDE_DIR})
 target_link_directories(wvmcc-reloc-section-test PRIVATE ${WASMVM_LIBRARY_DIR})
-target_link_libraries(wvmcc-reloc-section-test PRIVATE ${WASMVM_LIBRARY})
+target_link_libraries(wvmcc-reloc-section-test PRIVATE wvmcc_core)
 add_test(NAME reloc-section COMMAND wvmcc-reloc-section-test)
+
+add_executable(wvmcc-object-optimizer-test object_optimizer_test.cpp)
+target_include_directories(wvmcc-object-optimizer-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-object-optimizer-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-object-optimizer-test PRIVATE wvmcc_core)
+add_test(NAME object-optimizer COMMAND wvmcc-object-optimizer-test)
+
+add_executable(wvmcc-address-taken-scope-test address_taken_scope_test.cpp)
+target_include_directories(wvmcc-address-taken-scope-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-address-taken-scope-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-address-taken-scope-test PRIVATE wvmcc_core)
+add_test(NAME address-taken-scope COMMAND wvmcc-address-taken-scope-test)
+
+# #347: && / || do not re-normalize an operand that is already 0/1.
+add_executable(wvmcc-logical-operand-normalize-test logical_operand_normalize_test.cpp)
+target_include_directories(wvmcc-logical-operand-normalize-test PRIVATE ${WASMVM_INCLUDE_DIR})
+target_link_directories(wvmcc-logical-operand-normalize-test PRIVATE ${WASMVM_LIBRARY_DIR})
+target_link_libraries(wvmcc-logical-operand-normalize-test PRIVATE wvmcc_core)
+add_test(NAME logical-operand-normalize COMMAND wvmcc-logical-operand-normalize-test)

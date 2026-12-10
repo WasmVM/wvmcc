@@ -11,6 +11,13 @@ union U {
     long l;
 };
 
+static struct P gs = {5, 6};
+
+static int init_from_param(struct P p) {
+    struct P c = p;
+    return c.x == 5 && c.y == 6;
+}
+
 static struct P make(void) {
     struct P r;
     r.x = 3;
@@ -30,6 +37,18 @@ int main(void) {
     u.i = 9;
     union U v = u; /* union copy-initialization */
     if (v.i != 9) return 3;
+
+    /* Initialized through a pointer, to an automatic and to a file-scope
+     * object: the copy has to read the right memory either way (#139). */
+    struct P *p = &a;
+    struct P d = *p;
+    if (d.x != 1 || d.y != 2) return 4;
+    p = &gs;
+    struct P e = *p;
+    if (e.x != 5 || e.y != 6) return 5;
+
+    /* Initialized from a by-value parameter (#139). */
+    if (!init_from_param(gs)) return 6;
 
     return 0;
 }

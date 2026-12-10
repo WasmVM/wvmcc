@@ -105,7 +105,7 @@ C17 子集依里程碑分階段實作 The C17 subset is implemented in milestone
 
 - **暫不支援 Not yet supported：** VLA（可變長度陣列 variable-length arrays）、`_Complex` /
   `<complex.h>`（回報 `__STDC_NO_COMPLEX__`）、原子操作 atomics（`_Atomic`、`<stdatomic.h>`）、
-  執行緒 threads（`<threads.h>`）、`setjmp`/`longjmp`。
+  執行緒 threads（`<threads.h>`）。
 - **`long double` 別名為 `double` `long double` aliases `double`**（binary64）；不提供擴充精度
   no extended precision.
 - **`char` 預設有號 signed by default**；`-funsigned-char` 尚未實作 not yet implemented.
@@ -177,6 +177,8 @@ Inputs may mix `.c` sources (compiled in-memory) and `.o`/`.wasm` objects (linke
 | `-o <file>` | 輸出 wasm 至 `<file>`（預設 `a.wasm`）。/ Write output wasm to `<file>` (default `a.wasm`). |
 | `-c` | 僅編譯——輸出可連結的 `.wasm` 物件，不進行連結。/ Compile only — emit a linkable object, no link. |
 | `-E` | 僅執行前處理器，輸出至 stdout。/ Run the preprocessor only; write to stdout. |
+| `-D<name>[=<value>]` | 在第一行之前定義巨集（亦接受 `-D <spec>`；無值即為 `1`；`-D'F(x)=…'` 定義函式式巨集）。/ Define a macro before the first line (also `-D <spec>`; no value means `1`; `-D'F(x)=…'` is function-like). |
+| `-U<name>` | 取消定義巨集（亦接受 `-U <name>`）；`-D`/`-U` 依出現順序套用。/ Undefine a macro (also `-U <name>`); `-D`/`-U` apply in the order given. |
 | `--ast` | 傾印簡易 XML AST。/ Dump a simple XML AST. |
 | `-I <path>` | 新增標頭搜尋路徑（可重複；亦接受 `-I<path>`）。/ Add a header search path (repeatable). |
 | `-isystem <dir>` | 新增系統標頭搜尋路徑。/ Add a system header search path. |
@@ -187,6 +189,7 @@ Inputs may mix `.c` sources (compiled in-memory) and `.o`/`.wasm` objects (linke
 | `--map=<path>` | 輸出描述連結結果的連結映射表。/ Write a linker map. |
 | `--sysroot=<dir>` | 覆寫 sysroot（亦可用 `WVMCC_SYSROOT`，再者為相對 argv0 的 `../share/wvmcc`）。/ Override the sysroot. |
 | `-v` | 詳細模式：將連結階段邊界輸出至 stderr。/ Verbose: link-phase boundaries to stderr. |
+| `-s`, `--strip-names` | 不輸出 name section（預設會寫入函式、區域變數、全域、記憶體、tag 與資料區段名稱）。/ Leave out the name section (written by default). |
 | `-h`, `--help` | 顯示說明。/ Show help. |
 
 ### 範例 Examples

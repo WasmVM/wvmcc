@@ -134,8 +134,7 @@ void ASTVisitor::traverseStmt(const StmtPtr &s) {
                 // declaration in the init-clause is local to the loop (C
                 // 6.8.5p5), so it must not collide with prior sibling loops.
                 onEnterBlock();
-                if (fs->init) {
-                    auto bi = fs->init.value();
+                for (const auto& bi : fs->init) {
                     if (std::holds_alternative<DeclarationPtr>(bi->item)) {
                         auto d = std::get<DeclarationPtr>(bi->item);
                         onDeclaration(d);
@@ -202,18 +201,41 @@ void ASTVisitor::traverseExpr(const ExprPtr &e) {
         case Expr::Kind::Ident: onIdent(std::static_pointer_cast<IdentifierExpr>(e)); break;
         case Expr::Kind::Unary: traverseExpr(std::static_pointer_cast<UnaryExpr>(e)->rhs); break;
         case Expr::Kind::PostfixUnary: traverseExpr(std::static_pointer_cast<PostfixUnaryExpr>(e)->base); break;
-        case Expr::Kind::Cast: traverseExpr(std::static_pointer_cast<CastExpr>(e)->expr); break;
-        case Expr::Kind::Sizeof: {
-            auto s = std::static_pointer_cast<SizeofExpr>(e);
-            if (s->expr) traverseExpr(s->expr);
+        case Expr::Kind::Cast: {
+            auto c = std::static_pointer_cast<CastExpr>(e);
+            if (c->typeName) onTypeName(c->typeName);   // #254
+            traverseExpr(c->expr);
             break;
         }
-        case Expr::Kind::AlignOf: break;
-        case Expr::Kind::CompoundLiteral: traverseInit(std::static_pointer_cast<CompoundLiteral>(e)->init); break;
+        case Expr::Kind::Sizeof: {
+            auto s = std::static_pointer_cast<SizeofExpr>(e);
+            if (s->typeName) onTypeName(s->typeName);   // #254
+            if (s->expr) {
+                ++sizeofOperandDepth;
+                traverseExpr(s->expr);
+                --sizeofOperandDepth;
+            }
+            break;
+        }
+        case Expr::Kind::AlignOf: {
+            auto ao = std::static_pointer_cast<AlignOfExpr>(e);
+            if (ao->typeName) onTypeName(ao->typeName);   // #263
+            break;
+        }
+        case Expr::Kind::CompoundLiteral: {
+            auto cl = std::static_pointer_cast<CompoundLiteral>(e);
+            if (cl->typeName) onTypeName(cl->typeName);   // #254
+            onCompoundLiteral(cl);
+            traverseInit(cl->init);
+            break;
+        }
         case Expr::Kind::GenericSelection: {
             auto g = std::static_pointer_cast<GenericSelectionExpr>(e);
             traverseExpr(g->controlling);
-            for (const auto &a : g->assocs) traverseExpr(a.expr);
+            for (const auto &a : g->assocs) {
+                if (a.typeName) onTypeName(a.typeName);   // #263
+                traverseExpr(a.expr);
+            }
             break;
         }
         case Expr::Kind::Binary: {
@@ -231,6 +253,7 @@ void ASTVisitor::traverseExpr(const ExprPtr &e) {
         }
         case Expr::Kind::Call: {
             auto c = std::static_pointer_cast<CallExpr>(e);
+            onCall(c);
             traverseExpr(c->callee);
             for (const auto &a : c->args) traverseExpr(a);
             break;

@@ -29,18 +29,9 @@ public:
     // Skip contiguous whitespace and newline tokens
     void skipWhitespaceAndNewlines();
 
-    // If next token is a punctuator with exact lexeme `punct`, consume and return true
-    bool consumeIfPunctuator(const std::string& punct);
 
-    // If next token is an identifier, consume it and return its lexeme and span
-    std::optional<std::pair<std::string, wvmcc::SourceSpan>> consumeIfIdentifier();
 
-    // Expect an identifier; return true and fill `out` on success
-    bool expectIdentifier(std::string& out, wvmcc::SourceSpan* span = nullptr);
 
-    // Construct a parser Identifier expression node if next token is an identifier
-    // Returns nullptr if not an identifier.
-    ExprPtr consumeIdentifierAsExpr();
 
     // Undo one next(): the token is returned again by the following
     // peek()/next(). Used for two-token lookahead (`ident :` labeled-statement
@@ -48,11 +39,22 @@ public:
     // no ':' follows. LIFO when called repeatedly.
     void pushBack(const Token& t) { pending_.push_front(t); }
 
+    // #203: where the input ended, for a diagnostic such as "expected '}'"
+    // at end of file. As host cc reports it: on the final newline when the
+    // input ends with one, otherwise just past the last character. Empty when
+    // nothing has been read.
+    std::optional<wvmcc::SourcePos> endOfInput() const;
+
 private:
     wvmcc::Preprocessor* pp{nullptr};
     std::optional<wvmcc::PPToken> la;
     std::deque<Token> pending_;   // pushed-back tokens, served before `pp`
     std::size_t consumed_{0};
+    // #203: span of the last preprocessing token read from `pp`, of any kind
+    // (whitespace and newlines included), and whether it was a newline.
+    std::optional<wvmcc::SourceSpan> lastSpan_;
+    bool lastWasNewline_{false};
+    void noteRead(const wvmcc::PPToken& t);
 
     void refillLA();
 };

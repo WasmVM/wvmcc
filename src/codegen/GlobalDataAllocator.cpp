@@ -4,6 +4,7 @@
 namespace wvmcc::codegen {
 
 size_t GlobalDataAllocator::allocate(size_t size, size_t align) {
+    if (align > maxAlign_) maxAlign_ = align;
     // Align the current top to the requested alignment
     size_t alignedTop = (currentTop_ + align - 1) & ~(align - 1);
     

@@ -1,0 +1,3 @@
+[submodule "third_party/optimizations"]
+	path = third_party/optimizations
+	url = ../optimizations.git

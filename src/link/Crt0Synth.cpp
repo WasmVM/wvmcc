@@ -1,5 +1,6 @@
 #include <cstdint>
 #include "Crt0Synth.hpp"
+#include "../WasmTypes.hpp"
 #include "../codegen/StartWrapper.hpp"
 
 #include <algorithm>
@@ -57,35 +58,6 @@ bool isEnvImport(const WasmVM::WasmImport& imp, const std::string& name) {
     return imp.module == "env" && imp.name == name;
 }
 
-// #98: recover the largest single shadow-stack frame across all defined
-// functions by matching the prologue the compiler emits (FunctionCodegen::
-// generatePrologue):
-//   global.get $sp ; i64.const <frameSize> ; i64.sub ; local.tee $fp ; global.set $sp
-// The (get g … sub … set g) shape with a matching global index is unique to the
-// prologue — the epilogue uses i64.add and starts with local.get, and user code
-// never manipulates __stack_pointer directly. Returns 0 if no framed function.
-uint64_t maxFrameSize(const WasmVM::WasmModule& m) {
-    namespace Op = WasmVM::Opcode;
-    uint64_t maxFrame = 0;
-    for (const auto& f : m.funcs) {
-        const auto& b = f.body;
-        for (size_t i = 0; i + 4 < b.size(); ++i) {
-            if (b[i].opcode   != Op::Global_get) continue;
-            if (b[i+1].opcode != Op::I64_const)  continue;
-            if (b[i+2].opcode != Op::I64_sub)    continue;
-            if (b[i+3].opcode != Op::Local_tee)  continue;
-            if (b[i+4].opcode != Op::Global_set) continue;
-            auto* g0 = std::get_if<WasmVM::WasmInstr::OneIdx>(&b[i].imm);
-            auto* g1 = std::get_if<WasmVM::WasmInstr::OneIdx>(&b[i+4].imm);
-            auto* cn = std::get_if<WasmVM::WasmInstr::ConstI64>(&b[i+1].imm);
-            if (!g0 || !g1 || !cn || g0->index != g1->index) continue;
-            if (cn->value > 0)
-                maxFrame = std::max(maxFrame, (uint64_t)cn->value);
-        }
-    }
-    return maxFrame;
-}
-
 // Pull main's funcidx and whether it takes (argc, argv) out of the merged
 // output's exports + types. Returns std::nullopt if main isn't exported.
 struct MainInfo {
@@ -109,7 +81,8 @@ std::optional<MainInfo> findMain(const WasmVM::WasmModule& m) {
             if (defIdx >= m.funcs.size()) return std::nullopt;
             WasmVM::index_t typeidx = m.funcs[defIdx].typeidx;
             if (typeidx >= m.types.size()) return std::nullopt;
-            const auto& ft = m.types[typeidx];
+            if (!wvmcc::isPlainFuncType(m.types[typeidx])) return std::nullopt;
+            const auto& ft = m.types[typeidx].func();
             // hasArgv when first two params are (i32, i64) (per M1 ABI).
             bool hasArgv = ft.params.size() == 2 &&
                            ft.params[0] == WasmVM::ValueType::i32 &&
@@ -206,25 +179,18 @@ void synthesize(LinkContext& ctx) {
         m.mems.insert(m.mems.begin() + i, memTy);
     }
 
-    // #98: size mem[1] (shadow stack) to the largest single frame plus reserve.
-    // The stack pointer is initialized to its top; the stack grows downward and
-    // the crt0 argv[] block is carved from the same region (StartWrapper). The
-    // legacy fixed 1-page stack trapped for any frame > 64 KiB.
-    namespace sw = wvmcc::codegen::startwrapper;
-    uint64_t stackTop = sw::shadowStackSize(maxFrameSize(m));
-    {
-        uint64_t pages = stackTop / sw::kWasmPageSize;
-        if ((uint64_t)m.mems[1].min < pages)
-            m.mems[1].min = (decltype(m.mems[1].min))pages;
-    }
-
-    // Stack pointer: mut i64 initialized to the top of the shadow stack.
+    // #300: mem[1] (shadow stack) keeps its one page and grows on demand; the
+    // stack pointer starts at 0 and the stack grows upward, the crt0 argv[]
+    // block first (StartWrapper).
     {
         WasmVM::WasmGlobal sp;
         sp.type = WasmVM::GlobalType{WasmVM::GlobalType::variable,
                                      WasmVM::ValueType::i64};
-        sp.init = WasmVM::Instr::I64_const{(WasmVM::i64_t)stackTop};
+        sp.init = WasmVM::Instr::I64_const{0};
         m.globals.insert(m.globals.begin(), sp);
+        // #339: named like the import it replaces.
+        auto& gn = ctx.definedNames.globals;
+        gn.insert(gn.begin(), std::optional<std::string>("__stack_pointer"));
     }
     // Heap base: const i64 = round_up_8(max data-segment end).
     {
@@ -253,6 +219,8 @@ void synthesize(LinkContext& ctx) {
                                      WasmVM::ValueType::i64};
         hb.init = WasmVM::Instr::I64_const{(WasmVM::i64_t)top};
         m.globals.insert(m.globals.begin() + 1, hb);
+        ctx.definedNames.globals.insert(ctx.definedNames.globals.begin() + 1,
+                                        std::optional<std::string>("__heap_base"));   // #339
 
         // Size mem[0] to hold all static data (each Wasm page is 64 KiB); the
         // heap then grows from __heap_base within the rest of the last page.
@@ -265,6 +233,26 @@ void synthesize(LinkContext& ctx) {
             if ((uint64_t)m.mems[0].min < pages)
                 m.mems[0].min = (decltype(m.mems[0].min))pages;
         }
+    }
+
+    // #162: --max-memory=N:PAGES. Applied once every minimum above is final,
+    // so a maximum below what start-up already needs is caught here.
+    for (const auto& [idx, maxPages] : ctx.opts.max_memory_pages) {
+        const std::string flag = "--max-memory=" + std::to_string(idx) + ":"
+                               + std::to_string(maxPages);
+        if (idx >= m.mems.size()) {
+            ctx.error("link: " + flag + ": the linked module has no memory "
+                      + std::to_string(idx));
+            continue;
+        }
+        auto& mem = m.mems[idx];
+        if ((uint64_t)mem.min > maxPages) {
+            ctx.error("link: " + flag + ": memory " + std::to_string(idx)
+                      + " already needs " + std::to_string((uint64_t)mem.min)
+                      + " pages at start-up");
+            continue;
+        }
+        mem.max = (decltype(mem.min))maxPages;
     }
 
     // ===== The `-nostdlib` boundary =====
@@ -298,6 +286,13 @@ void synthesize(LinkContext& ctx) {
     // for the shift, and it must be the only one.
     auto exitInfo  = findExportedFunc(m, "exit");
     auto flushInfo = exitInfo ? std::nullopt : findExportedFunc(m, "__stdio_exit");
+    // #300: the grow helper synthesizeStackGrow defined (and exported until
+    // stripLinkOnlyExports) before import resolution.
+    auto growInfo  = findExportedFunc(m, wvmcc::codegen::startwrapper::kStackGrowName);
+    if (!growInfo) {
+        ctx.error("link: internal error: no shadow-stack grow helper for the start wrapper");
+        return;
+    }
 
     // The codegen-side "main" export served as our hint to find main —
     // remove it now so the start wrapper's own "main" export doesn't
@@ -320,23 +315,13 @@ void synthesize(LinkContext& ctx) {
     // Build the 4 sys_proc imports by hand (M2-F's helper writes to a
     // module from scratch with `nextFuncIndex` starting at 0; here we
     // want to insert at the FRONT).
-    auto findOrInternType = [&](const WasmVM::FuncType& want) -> WasmVM::index_t {
-        for (WasmVM::index_t i = 0; i < (WasmVM::index_t)m.types.size(); ++i) {
-            if (m.types[i].params == want.params &&
-                m.types[i].results == want.results) {
-                return i;
-            }
-        }
-        m.types.push_back(want);
-        return (WasmVM::index_t)(m.types.size() - 1);
-    };
     auto makeSysProcImport = [&](const std::string& name,
                                  std::vector<WasmVM::ValueType> params,
                                  std::vector<WasmVM::ValueType> results) {
         WasmVM::FuncType ft;
         ft.params = std::move(params);
         ft.results = std::move(results);
-        WasmVM::index_t typeidx = findOrInternType(ft);
+        WasmVM::index_t typeidx = wvmcc::internFuncType(m, ft);
         WasmVM::WasmImport imp;
         imp.module = "sys_proc";
         imp.name = name;
@@ -364,8 +349,47 @@ void synthesize(LinkContext& ctx) {
     if (flushInfo) flushShifted = *flushInfo + kSysProcCount;
     std::optional<WasmVM::index_t> exitShifted;
     if (exitInfo) exitShifted = *exitInfo + kSysProcCount;
-    emitStartWrapper(m, sp, mainShifted, mainInfo->hasArgv, flushShifted,
-                     exitShifted);
+    emitStartWrapper(m, sp, mainShifted, mainInfo->hasArgv,
+                     *growInfo + kSysProcCount, flushShifted, exitShifted);
+}
+
+void synthesizeStackGrow(LinkContext& ctx) {
+    auto& m = ctx.output;
+    namespace sw = wvmcc::codegen::startwrapper;
+    // Already defined (exported) by an input: nothing to do.
+    if (findExportedFunc(m, sw::kStackGrowName)) return;
+    bool imported = false;
+    for (const auto& imp : m.imports) {
+        if (std::holds_alternative<WasmVM::index_t>(imp.desc) && isEnvImport(imp, sw::kStackGrowName))
+            imported = true;
+    }
+    // The start wrapper needs it even when no TU imports it.
+    if (!imported && ctx.opts.no_stdlib) return;
+
+    // mem[1] is env.__stack_memory, the second memory crt0 materializes; its
+    // index is its position among the memory imports (1 when absent).
+    WasmVM::index_t stackMem = 1;
+    {
+        WasmVM::index_t memIdx = 0;
+        for (const auto& imp : m.imports) {
+            if (!std::holds_alternative<WasmVM::MemType>(imp.desc)) continue;
+            if (isEnvImport(imp, "__stack_memory")) { stackMem = memIdx; break; }
+            ++memIdx;
+        }
+    }
+    WasmVM::index_t funcImports = 0;
+    for (const auto& imp : m.imports)
+        if (std::holds_alternative<WasmVM::index_t>(imp.desc)) ++funcImports;
+    const WasmVM::index_t idx = funcImports + (WasmVM::index_t)m.funcs.size();
+    m.funcs.push_back(sw::makeStackGrowFunc(m, stackMem));
+    WasmVM::WasmExport ex;
+    ex.name = sw::kStackGrowName;
+    ex.desc = WasmVM::WasmExport::DescType::func;
+    ex.index = idx;
+    m.exports.push_back(ex);
+    // Import resolution points every TU's env.__wvmcc_stack_grow at it; the
+    // export itself is stripped with the other link-only symbols.
+    ctx.linkOnlyExports.insert(sw::kStackGrowName);
 }
 
 } // namespace wvmcc::link::crt0

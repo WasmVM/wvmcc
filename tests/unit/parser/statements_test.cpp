@@ -79,7 +79,7 @@ int main() {
         auto st = std::get<StmtPtr>(bi->item);
         auto fs = std::dynamic_pointer_cast<ForStmt>(st);
         if (!fs) { std::cerr << "expected ForStmt (expr init)" << std::endl; return 10; }
-        if (!fs->init.has_value()) { std::cerr << "for: expected init expression" << std::endl; return 11; }
+        if (fs->init.size() != 1) { std::cerr << "for: expected init expression" << std::endl; return 11; }
     }
 
     // for loop with declaration init
@@ -90,7 +90,7 @@ int main() {
         auto st = std::get<StmtPtr>(bi->item);
         auto fs = std::dynamic_pointer_cast<ForStmt>(st);
         if (!fs) { std::cerr << "expected ForStmt (decl init)" << std::endl; return 13; }
-        if (!fs->init.has_value()) { std::cerr << "for(decl): expected init declaration" << std::endl; return 14; }
+        if (fs->init.size() != 1) { std::cerr << "for(decl): expected init declaration" << std::endl; return 14; }
     }
 
     // switch with case/default
@@ -112,6 +112,31 @@ int main() {
             }
         }
         if (!sawCase || !sawDefault) { std::cerr << "expected case and default in switch body" << std::endl; return 18; }
+    }
+
+    // consecutive labels: a labeled-statement's substatement may itself be a
+    // labeled-statement (6.8.1p1), so `case 1: case 2: stmt;` nests one inside
+    // the other rather than ending the case at the ':'.
+    {
+        std::string src = "int main() { switch(x) { case 1: case 2: default: a = 1; break; } return 0; }\n";
+        if (parse_first_function(src, f, diags) != 0) { std::cerr << "chained case parse failed" << std::endl; return 32; }
+        for (auto &d : diags) {
+            if (d.severity == wvmcc::Diagnostic::Severity::Error) {
+                std::cerr << "unexpected error for chained case labels: " << d.message << std::endl; return 33;
+            }
+        }
+        auto bi = f->body[0];
+        auto ss = std::dynamic_pointer_cast<SwitchStmt>(std::get<StmtPtr>(bi->item));
+        if (!ss) { std::cerr << "expected SwitchStmt (chained case)" << std::endl; return 34; }
+        auto body = std::dynamic_pointer_cast<CompoundStmt>(ss->body);
+        if (!body || body->items.empty()) { std::cerr << "chained case: switch body not compound" << std::endl; return 35; }
+        auto outer = std::dynamic_pointer_cast<CaseStmt>(std::get<StmtPtr>(body->items[0]->item));
+        if (!outer) { std::cerr << "expected outer CaseStmt" << std::endl; return 36; }
+        auto inner = std::dynamic_pointer_cast<CaseStmt>(outer->stmt);
+        if (!inner) { std::cerr << "expected CaseStmt nested in CaseStmt" << std::endl; return 37; }
+        if (!std::dynamic_pointer_cast<DefaultStmt>(inner->stmt)) {
+            std::cerr << "expected DefaultStmt nested in the inner CaseStmt" << std::endl; return 38;
+        }
     }
 
     // labels and goto

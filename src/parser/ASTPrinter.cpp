@@ -1,5 +1,6 @@
 // Implementation of ASTPrinter: produce a small XML representation
 #include "ASTPrinter.hpp"
+#include <algorithm>
 #include <sstream>
 #include <type_traits>
 #include <iostream>
@@ -174,7 +175,15 @@ void ASTPrinter::emitSpecifiersEntries(const DeclarationSpecifiers &specs) {
                         std::string repr = kind;
                         if (!name.empty()) { repr += " "; repr += name; }
                         simpleTag("Spec", repr);
+                    } else if (std::find(expanding_.begin(), expanding_.end(), ts.su.get()) != expanding_.end()) {
+                        // #190: already being printed further out (a self- or
+                        // mutual reference): print a reference, do not expand.
+                        writeIndent();
+                        os_ << "<" << kind;
+                        if (!name.empty()) os_ << " name=\"" << esc(name) << "\"";
+                        os_ << " ref=\"true\"/>\n";
                     } else {
+                        expanding_.push_back(ts.su.get());
                         // print detailed struct/union with members
                         openTag(kind + "", (!name.empty() ? std::string("name=\"") + esc(name) + std::string("\"") : std::string()));
                         openTag("Members");
@@ -204,6 +213,7 @@ void ASTPrinter::emitSpecifiersEntries(const DeclarationSpecifiers &specs) {
                         }
                         closeTag("Members");
                         closeTag(kind + "");
+                        expanding_.pop_back();
                     }
                 } else if (!ts.text.empty()) simpleTag("Spec", ts.text);
                 break;
@@ -324,7 +334,7 @@ void ASTPrinter::visitStmt(const StmtPtr &s) {
             auto fs = std::dynamic_pointer_cast<ForStmt>(s);
             if (fs) {
                 openTag("For");
-                if (fs->init) visitBlockItem(*fs->init);
+                for (const auto& bi : fs->init) visitBlockItem(bi);
                 if (fs->cond) visitExpr(*fs->cond);
                 if (fs->step) visitExpr(*fs->step);
                 if (fs->body) visitStmt(fs->body);

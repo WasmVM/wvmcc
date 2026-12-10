@@ -12,6 +12,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The WasmVM release wvmcc is built and tested against. wvmcc requires v1.7 or
+# newer (the name section and the wasm optimizer in third_party/optimizations
+# need it); pinning keeps a WasmVM release from silently changing what CI
+# installs.
+env:
+  WASMVM_VERSION: v1.7
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -37,6 +44,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        # third_party/optimizations (the wasm optimizer) is a submodule.
+        submodules: true
 
     - name: Install build tools
       run: |
@@ -56,6 +66,10 @@ jobs:
       uses: WasmVM/install-action@main
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
+        # Pinned: wvmcc requires v1.7+ (name section, wasm optimizer). Without this the
+        # action installs whatever is newest, so a WasmVM release could break
+        # master with no commit here. Bump deliberately.
+        version: ${{ env.WASMVM_VERSION }}
         dev: true
 
     - name: Configure CMake
@@ -70,18 +84,19 @@ jobs:
     - name: Build
       run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }} --parallel
 
-    # Gating policy mirrors .gitlab-ci.yml: host/unit tests gate the build;
-    # the C17 conformance scaffold (label `standard`) gates only on its
-    # `status-supported` rows. Deferred/partial rows are intentionally
-    # incomplete features and are exercised as informational on GitLab
-    # (`test-standard-partial`, allow_failure) — they do not gate here either.
+    # Gating policy: see the CANONICAL STATEMENT in .gitlab-ci.yml (#305) —
+    # every test gates except status-partial / status-deferred rows (intentionally
+    # incomplete; informational only: on GitLab via the allow_failure
+    # test-standard-partial job, locally via `ninja check-partial`). Step 1 gates
+    # the host/unit suite; step 2 gates the C17 conformance rows (supported +
+    # by-design) — the same set GitLab's `test` job gates.
     - name: Test (host/unit)
       working-directory: ${{ steps.strings.outputs.build-output-dir }}
       run: ctest --build-config ${{ matrix.build_type }} --label-exclude standard --output-on-failure --timeout 60
 
-    - name: Test (C17 conformance, supported rows)
+    - name: Test (C17 conformance, supported + by-design rows)
       working-directory: ${{ steps.strings.outputs.build-output-dir }}
-      run: ctest --build-config ${{ matrix.build_type }} -L status-supported --output-on-failure --timeout 60
+      run: ctest --build-config ${{ matrix.build_type }} -L 'status-(supported|by-design)' --output-on-failure --timeout 60
 
     - name: Upload build/test artifacts on failure
       if: failure()

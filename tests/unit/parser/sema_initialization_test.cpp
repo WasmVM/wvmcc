@@ -50,7 +50,16 @@ int main() {
     struct Case { std::string src; std::string expect; } cases[] = {
         { "int x = {1,2};\n", "too many initializers for scalar" },
         { "struct S { int a; int b; }; struct S s = {1,2,3};\n", "excess elements in initializer" },
-        { "char s[] = \"hi\";\n", "" }
+        { "char s[] = \"hi\";\n", "" },
+        // #216: at block scope a designator naming an aggregate member, then a
+        // value without braces, fills that member (brace elision); not excess.
+        { "struct In { int x, y; }; struct M { struct In in; int z; };\n"
+          "void f(void) { struct M v = { .in = 1, 2, 3 }; }\n", "" },
+        { "struct In { int x, y; }; struct M { struct In in; int z; };\n"
+          "void f(void) { struct M v[2] = { [0].in = 1, 2, 3 }; }\n", "" },
+        // ...while a value past the last member is still reported there.
+        { "struct In { int x, y; }; struct M { struct In in; int z; };\n"
+          "void f(void) { struct M v = { .z = 1, 2 }; }\n", "excess elements in initializer" },
     };
 
     for (auto &c : cases) {

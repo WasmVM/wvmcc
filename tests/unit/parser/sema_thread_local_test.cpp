@@ -57,7 +57,7 @@ int main() {
         // _Thread_local with constant initializer is valid (C17 §6.7.9 constraint 4)
         { "_Thread_local int x = 42;\n", "" },
         // _Thread_local with non-constant initializer must error
-        { "int y = 1; _Thread_local int x = y;\n", "must be constant expression" },
+        { "int y = 1; _Thread_local int x = y;\n", "initializer element is not a compile-time constant" },
         // _Thread_local combined with extern is valid
         { "extern _Thread_local int x;\n", "" },
         // _Thread_local combined with static is valid

@@ -40,9 +40,11 @@ set(RUNTIME_SOURCES
     src/time.c
     src/assert.c
     src/math.c
+    src/math_fl.c
     src/stdio_core.c
     src/printf.c
     src/locale.c
+    src/setjmp.c
 )
 
 set(RUNTIME_OBJECTS)

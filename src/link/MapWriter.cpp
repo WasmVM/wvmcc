@@ -29,6 +29,7 @@ const char* importKindName(const WasmVM::WasmImport& imp) {
     if (std::holds_alternative<WasmVM::TableType>(imp.desc))  return "table";
     if (std::holds_alternative<WasmVM::MemType>(imp.desc))    return "memory";
     if (std::holds_alternative<WasmVM::GlobalType>(imp.desc)) return "global";
+    if (std::holds_alternative<WasmVM::TagType>(imp.desc))    return "tag";
     return "?";
 }
 
@@ -38,6 +39,7 @@ const char* exportKindName(WasmVM::WasmExport::DescType d) {
         case WasmVM::WasmExport::DescType::table:  return "table";
         case WasmVM::WasmExport::DescType::mem:    return "memory";
         case WasmVM::WasmExport::DescType::global: return "global";
+        case WasmVM::WasmExport::DescType::tag:    return "tag";
     }
     return "?";
 }
@@ -123,6 +125,25 @@ void writeMap(LinkContext& ctx) {
         }
     }
     out << "\n";
+
+    // Tags. Omitted entirely when there are none, so a map for a module without
+    // exception handling reads exactly as it did before.
+    {
+        WasmVM::index_t tagImports = 0;
+        for (const auto& imp : m.imports) {
+            if (std::holds_alternative<WasmVM::TagType>(imp.desc)) ++tagImports;
+        }
+        if (tagImports > 0 || !m.tags.empty()) {
+            out << "Tags:\n";
+            out << "  imports: " << tagImports << "\n";
+            out << "  defined: " << m.tags.size() << "\n";
+            for (size_t i = 0; i < m.tags.size(); ++i) {
+                out << "  tag " << (tagImports + i) << ": type " << m.tags[i]
+                    << "\n";
+            }
+            out << "\n";
+        }
+    }
 
     out << "Globals:\n";
     for (size_t i = 0; i < m.globals.size(); ++i) {

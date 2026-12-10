@@ -289,9 +289,26 @@ static inline Token classify_local(const wvmcc::PPToken& pp) {
             info.value = acc;
             return Token(CharacterToken{info}, pp.span);
         }
-        case K::StringLiteral:
-            if (pp.decodedString.has_value()) return Token(StringLiteralToken{pp.decodedString.value()}, pp.span);
-            return Token(StringLiteralToken{pp.lexeme}, pp.span);
+        case K::StringLiteral: {
+            // #168: encode the decoded elements for the (final) prefix.
+            const std::string& lx = pp.lexeme;
+            std::string prefix;
+            if (lx.size() >= 3 && lx[0] == 'u' && lx[1] == '8') prefix = "u8";
+            else if (!lx.empty() && (lx[0] == 'u' || lx[0] == 'U' || lx[0] == 'L')) prefix = std::string(1, lx[0]);
+            if (pp.decodedUnits.has_value()) {
+                size_t elemSize = 0, n = 0;
+                return Token(StringLiteralToken{wvmcc::encodeLiteralUnits(*pp.decodedUnits, prefix, elemSize, n), prefix}, pp.span);
+            }
+            if (pp.decodedString.has_value()) {
+                if (prefix == "u" || prefix == "U" || prefix == "L") {
+                    size_t elemSize = 0, n = 0;
+                    return Token(StringLiteralToken{wvmcc::encodeLiteralUnits(
+                        wvmcc::literalUnitsFromUtf8(pp.decodedString.value()), prefix, elemSize, n), prefix}, pp.span);
+                }
+                return Token(StringLiteralToken{pp.decodedString.value(), prefix}, pp.span);
+            }
+            return Token(StringLiteralToken{pp.lexeme, prefix}, pp.span);
+        }
         case K::Punctuator:
             return Token(PunctuatorToken{pp.lexeme}, pp.span);
         case K::Other:
@@ -326,6 +343,7 @@ std::optional<Token> Lexer::next() {
     la = std::nullopt;
     refillLA();
     if (!ppTok) return std::nullopt;
+    noteRead(*ppTok);
     auto tk = classify_local(*ppTok);
     if (tk.kind() == TokenKind::EndOfFile) return std::nullopt;
     ++consumed_;
@@ -337,6 +355,7 @@ void Lexer::skipWhitespaceAndNewlines() {
     refillLA();
     while (la) {
         if (la->kind == wvmcc::PPTokenKind::Whitespace || la->kind == wvmcc::PPTokenKind::Newline) {
+            noteRead(*la);
             if (pp) pp->next();
             la = std::nullopt;
             refillLA();
@@ -346,92 +365,20 @@ void Lexer::skipWhitespaceAndNewlines() {
     }
 }
 
-bool Lexer::consumeIfPunctuator(const std::string& punct) {
-    if (!pending_.empty()) {
-        const Token& t = pending_.front();
-        if (t.kind() == TokenKind::Punctuator && t.lexeme() == punct) {
-            pending_.pop_front();
-            ++consumed_;
-            return true;
-        }
-        return false;
-    }
-    skipWhitespaceAndNewlines();
-    refillLA();
-    if (!la) return false;
-    if (la->kind == wvmcc::PPTokenKind::Punctuator && la->lexeme == punct) {
-        if (pp) pp->next();
-        la = std::nullopt;
-        refillLA();
-        return true;
-    }
-    return false;
-}
-
-std::optional<std::pair<std::string, wvmcc::SourceSpan>> Lexer::consumeIfIdentifier() {
-    if (!pending_.empty()) {
-        const Token& t = pending_.front();
-        if (t.kind() == TokenKind::Identifier) {
-            auto out = std::make_pair(t.lexeme(), t.span);
-            pending_.pop_front();
-            ++consumed_;
-            return out;
-        }
-        return std::nullopt;
-    }
-    skipWhitespaceAndNewlines();
-    refillLA();
-    if (!la) return std::nullopt;
-    if (la->kind == wvmcc::PPTokenKind::Identifier) {
-        auto lex = la->lexeme;
-        auto sp = la->span;
-        if (pp) pp->next();
-        la = std::nullopt;
-        refillLA();
-        return std::make_pair(lex, sp);
-    }
-    return std::nullopt;
-}
-
-bool Lexer::expectIdentifier(std::string& out, wvmcc::SourceSpan* span) {
-    if (!pending_.empty()) {
-        const Token& t = pending_.front();
-        if (t.kind() == TokenKind::Identifier) {
-            out = t.lexeme();
-            if (span) *span = t.span;
-            pending_.pop_front();
-            ++consumed_;
-            return true;
-        }
-        return false;
-    }
-    skipWhitespaceAndNewlines();
-    refillLA();
-    if (!la) return false;
-    if (la->kind == wvmcc::PPTokenKind::Identifier) {
-        out = la->lexeme;
-        if (span) *span = la->span;
-        if (pp) pp->next();
-        la = std::nullopt;
-        refillLA();
-        return true;
-    }
-    return false;
-}
-
-ExprPtr Lexer::consumeIdentifierAsExpr() {
-    auto opt = consumeIfIdentifier();
-    if (!opt) return nullptr;
-    auto node = std::make_shared<IdentifierExpr>();
-    node->name = opt->first;
-    node->span = opt->second;
-    return node;
-}
-
 void Lexer::refillLA() {
     if (!la) {
         if (pp) la = pp->peek();
     }
+}
+
+void Lexer::noteRead(const wvmcc::PPToken& t) {
+    lastSpan_ = t.span;
+    lastWasNewline_ = t.kind == wvmcc::PPTokenKind::Newline;
+}
+
+std::optional<wvmcc::SourcePos> Lexer::endOfInput() const {
+    if (!lastSpan_) return std::nullopt;
+    return lastWasNewline_ ? lastSpan_->begin : lastSpan_->end;
 }
 
 } // namespace wvmcc::parser

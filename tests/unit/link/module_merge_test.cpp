@@ -56,7 +56,7 @@ static WasmVM::WasmModule make_minimal_linkable(int answer,
     // Type 0: () -> i32
     WasmVM::FuncType ft;
     ft.results.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft);
+    m.types.push_back(WasmVM::SubType(ft));
 
     // Func: returns `answer`.
     WasmVM::WasmFunc fn;
@@ -139,7 +139,7 @@ int main() {
         putsTy.results.push_back(WasmVM::ValueType::i32);
         auto inject_puts = [&](WasmVM::WasmModule& m) {
             // Intern the type.
-            m.types.insert(m.types.begin(), putsTy);
+            m.types.insert(m.types.begin(), WasmVM::SubType(putsTy));
             // Bump existing func.typeidx by 1.
             for (auto& f : m.funcs) ++f.typeidx;
             WasmVM::WasmImport imp;

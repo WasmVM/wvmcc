@@ -4,6 +4,7 @@
 #include <ostream>
 #include <memory>
 #include <string>
+#include <vector>
 #include "AST.hpp"
 
 namespace wvmcc::parser {
@@ -16,6 +17,10 @@ public:
 private:
     std::ostream &os_;
     int indent_ = 0;
+    // #190: struct/union bodies currently being printed. The parser shares one
+    // specifier per tag, so a self- or mutually referencing type is a cycle; a
+    // tag met again inside its own body is printed as a reference.
+    std::vector<const StructOrUnionSpecifier *> expanding_;
 
     void writeIndent();
     void openTag(const std::string &name, const std::string &attrs = "");

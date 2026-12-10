@@ -483,7 +483,7 @@ static int test_for_with_decl_init() {
 
     auto fs = make_ast<ForStmt>();
     fs->kind = Stmt::Kind::For;
-    fs->init = wrapDecl(makeIntDecl("i", makeI32(0)));
+    fs->init.push_back(wrapDecl(makeIntDecl("i", makeI32(0))));
     fs->body = makeReturnStmt(iExpr);
 
     codegen.emitStmt(fs);
@@ -607,17 +607,29 @@ static int test_return_call() {
 // ---------------------------------------------------------------------------
 
 // Simulate: int f() { int x; (&x); return 0; }
-// x is address-taken → MemoryLocal, frameSize = 4 (sizeof int)
-// Expected final instructions (M2-B prologue: fp = *new* SP at bottom of
-// frame; epilogue restores SP = fp + frameSize):
-//   [0]  Global_get{0}          // prologue: push old SP
-//   [1]  I64_const{4}           // prologue: frameSize
-//   [2]  I64_sub                // prologue: new SP = old SP - frameSize
-//   [3]  Local_tee{0}           // prologue: fp = new SP
-//   [4]  Global_set{0}          // prologue: commit new SP
-//   [5–...] body...
-//   epilogue before each return / at function end:
-//     Local_get{fp}; I64_const{frameSize}; I64_add; Global_set{0}
+// x is address-taken → MemoryLocal, frameSize = 8 (sizeof int = 4, rounded
+// up to 8 so the frame pointer stays aligned, #180)
+// Expected final instructions (#300: the shadow stack grows upward, fp = SP at
+// the frame's low end, and mem[1] is made to reach the frame's end before SP
+// moves there; the epilogue restores SP = fp):
+//   [0]  Global_get{0}          // fp = SP
+//   [1]  Local_tee{fp}
+//   [2]  I64_const{8}           // frameSize
+//   [3]  I64_add                // end = fp + frameSize
+//   [4]  Local_set{end}
+//   [5]  Local_get{end}         // reserve: end > memory.size(1) << 16 ?
+//   [6]  Memory_size{1}
+//   [7]  I64_const{16}
+//   [8]  I64_shl
+//   [9]  I64_gt_u
+//   [10] If
+//   [11] Local_get{end}
+//   [12] Call{grow}             // index 0 here: no ModuleCodegen in this test
+//   [13] End
+//   [14] Local_get{end}         // SP = end
+//   [15] Global_set{0}
+//   [16-...] body...
+//   epilogue before each return / at function end: Local_get{fp}; Global_set{0}
 static int test_memory_local_prologue_epilogue() {
     TypeMap typeMap;
     SymbolTable symbolTable;
@@ -654,71 +666,49 @@ static int test_memory_local_prologue_epilogue() {
 
     const auto& instrs = wasmFunc.body;
 
-    if (instrs.size() < 5) {
-        std::cerr << "test_memory_local_prologue_epilogue: too few instrs (" << instrs.size() << ")\n";
-        return 1;
-    }
-    if (!is(instrs[0], WasmVM::Opcode::Global_get)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [0] expected Global_get\n"; return 2;
-    }
-    auto fsize = asI64Const(instrs[1]);
-    if (!fsize || fsize->value != 4) {
-        std::cerr << "test_memory_local_prologue_epilogue: [1] expected I64_const{4}, got "
-                  << (fsize ? std::to_string(fsize->value) : "?") << "\n"; return 3;
-    }
-    if (!is(instrs[2], WasmVM::Opcode::I64_sub)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [2] expected I64_sub\n"; return 4;
-    }
-    auto ltee = asOneIdx(instrs[3], WasmVM::Opcode::Local_tee);
-    if (!ltee) {
-        std::cerr << "test_memory_local_prologue_epilogue: [3] expected Local_tee{fp}\n"; return 5;
-    }
-    if (!is(instrs[4], WasmVM::Opcode::Global_set)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [4] expected Global_set\n"; return 6;
-    }
-
-    // Body: (&x) → Local_get{fp}, I64_const{0}, I64_add, I64_const{1<<60},
-    //   I64_or (mem[1] pointer tag), Drop                                   (6 instrs)
-    // Return: I32_const{0}, [epilogue Local_get fp, I64_const, I64_add,
-    //   Global_set] (4), Return                                             (6 instrs)
-    // Fallthrough epilogue: Local_get{fp}, I64_const, I64_add, Global_set   (4 instrs)
-    // End                                                                   (1 instr)
-    // Total: 5 prologue + 6 body + 6 return-w-epilogue + 4 trailing + 1 end = 22
-    if (instrs.size() != 22) {
-        std::cerr << "test_memory_local_prologue_epilogue: expected 22 instrs, got " << instrs.size() << "\n";
-        return 7;
-    }
-
-    // Return-side epilogue: instrs[12..15]
-    auto fpGet = asOneIdx(instrs[12], WasmVM::Opcode::Local_get);
-    if (!fpGet || fpGet->index != ltee->index) {
-        std::cerr << "test_memory_local_prologue_epilogue: [12] expected Local_get{fp}\n"; return 8;
-    }
-    auto fpConst = asI64Const(instrs[13]);
-    if (!fpConst || fpConst->value != 4) {
-        std::cerr << "test_memory_local_prologue_epilogue: [13] expected I64_const{4}\n"; return 9;
-    }
-    if (!is(instrs[14], WasmVM::Opcode::I64_add)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [14] expected I64_add\n"; return 10;
-    }
-    if (!is(instrs[15], WasmVM::Opcode::Global_set)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [15] expected Global_set\n"; return 11;
-    }
-    if (!is(instrs[16], WasmVM::Opcode::Return)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [16] expected Return\n"; return 12;
-    }
-
-    // Trailing fallthrough epilogue: instrs[17..20]
-    auto fpGet2 = asOneIdx(instrs[17], WasmVM::Opcode::Local_get);
-    if (!fpGet2 || fpGet2->index != ltee->index) {
-        std::cerr << "test_memory_local_prologue_epilogue: [17] expected Local_get{fp}\n"; return 13;
-    }
-    if (!is(instrs[20], WasmVM::Opcode::Global_set)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [20] expected Global_set\n"; return 14;
-    }
-    if (!is(instrs[21], WasmVM::Opcode::End)) {
-        std::cerr << "test_memory_local_prologue_epilogue: [21] expected End\n"; return 15;
-    }
+    namespace Op = WasmVM::Opcode;
+    auto fail = [](int code, const std::string& what) {
+        std::cerr << "test_memory_local_prologue_epilogue: " << what << "\n";
+        return code;
+    };
+    // Prologue (16) + body (6) + return with epilogue (I32_const, 2, Return = 4)
+    // + fallthrough epilogue (2) + End (1) = 29.
+    if (instrs.size() != 29)
+        return fail(1, "expected 29 instrs, got " + std::to_string(instrs.size()));
+    if (!is(instrs[0], Op::Global_get)) return fail(2, "[0] expected Global_get");
+    auto ltee = asOneIdx(instrs[1], Op::Local_tee);
+    if (!ltee) return fail(3, "[1] expected Local_tee{fp}");
+    auto fsize = asI64Const(instrs[2]);
+    if (!fsize || fsize->value != 8) return fail(4, "[2] expected I64_const{8}");
+    if (!is(instrs[3], Op::I64_add)) return fail(5, "[3] expected I64_add");
+    auto endSet = asOneIdx(instrs[4], Op::Local_set);
+    if (!endSet || endSet->index == ltee->index) return fail(6, "[4] expected Local_set{end}");
+    auto endGet = asOneIdx(instrs[5], Op::Local_get);
+    if (!endGet || endGet->index != endSet->index) return fail(7, "[5] expected Local_get{end}");
+    auto msize = asOneIdx(instrs[6], Op::Memory_size);
+    if (!msize || msize->index != 1) return fail(8, "[6] expected Memory_size{1}");
+    auto shift = asI64Const(instrs[7]);
+    if (!shift || shift->value != 16) return fail(9, "[7] expected I64_const{16}");
+    if (!is(instrs[8], Op::I64_shl)) return fail(10, "[8] expected I64_shl");
+    if (!is(instrs[9], Op::I64_gt_u)) return fail(11, "[9] expected I64_gt_u");
+    if (!is(instrs[10], Op::If)) return fail(12, "[10] expected If");
+    auto endGet2 = asOneIdx(instrs[11], Op::Local_get);
+    if (!endGet2 || endGet2->index != endSet->index) return fail(13, "[11] expected Local_get{end}");
+    if (!asOneIdx(instrs[12], Op::Call)) return fail(14, "[12] expected Call{grow}");
+    if (!is(instrs[13], Op::End)) return fail(15, "[13] expected End");
+    auto endGet3 = asOneIdx(instrs[14], Op::Local_get);
+    if (!endGet3 || endGet3->index != endSet->index) return fail(16, "[14] expected Local_get{end}");
+    if (!is(instrs[15], Op::Global_set)) return fail(17, "[15] expected Global_set");
+    // Return-side epilogue: [22] I32_const 0, [23] Local_get{fp}, [24] Global_set, [25] Return
+    auto fpGet = asOneIdx(instrs[23], Op::Local_get);
+    if (!fpGet || fpGet->index != ltee->index) return fail(18, "[23] expected Local_get{fp}");
+    if (!is(instrs[24], Op::Global_set)) return fail(19, "[24] expected Global_set");
+    if (!is(instrs[25], Op::Return)) return fail(20, "[25] expected Return");
+    // Trailing fallthrough epilogue: [26] Local_get{fp}, [27] Global_set, [28] End
+    auto fpGet2 = asOneIdx(instrs[26], Op::Local_get);
+    if (!fpGet2 || fpGet2->index != ltee->index) return fail(21, "[26] expected Local_get{fp}");
+    if (!is(instrs[27], Op::Global_set)) return fail(22, "[27] expected Global_set");
+    if (!is(instrs[28], Op::End)) return fail(23, "[28] expected End");
     return 0;
 }
 
@@ -846,38 +836,41 @@ static int test_ac1_shadow_stack_address_sequence() {
 
     const auto& instrs = wf.body;
 
-    // Prologue (x is address-taken → shadow stack):
-    //   Global_get, I64_const{4}, I64_sub, Local_tee{fp}, Global_set
-    // (fp now points to the *new* SP at the bottom of the frame so that
-    // memory-resident locals at offset `o` live at fp+o.)
-    if (instrs.size() < 5) { std::cerr << "AC1: too few instrs (" << instrs.size() << ")\n"; return 1; }
+    // Prologue (x is address-taken → shadow stack), 16 instructions (#300,
+    // spelled out in test_memory_local_prologue_epilogue):
+    //   Global_get, Local_tee{fp}, I64_const{8}, I64_add, ... Global_set
+    // (frame size 4 for int x, rounded up to 8 to keep fp aligned, #180)
+    // (fp is the SP at entry, the low end of the frame, so memory-resident
+    // locals at offset `o` live at fp+o.)
+    constexpr size_t B = 16;   // first body instruction
+    if (instrs.size() < B + 6) { std::cerr << "AC1: too few instrs (" << instrs.size() << ")\n"; return 1; }
     if (!is(instrs[0], WasmVM::Opcode::Global_get)) { std::cerr << "AC1: [0] expected Global_get (prologue)\n"; return 2; }
-    auto fsize = asI64Const(instrs[1]);
-    if (!fsize || fsize->value != 4) { std::cerr << "AC1: [1] expected I64_const{4} (frame size=4 for int x)\n"; return 3; }
-    if (!is(instrs[2], WasmVM::Opcode::I64_sub)) { std::cerr << "AC1: [2] expected I64_sub (prologue)\n"; return 4; }
-    auto ltee = asOneIdx(instrs[3], WasmVM::Opcode::Local_tee);
-    if (!ltee) { std::cerr << "AC1: [3] expected Local_tee{fp} (prologue)\n"; return 5; }
-    if (!is(instrs[4], WasmVM::Opcode::Global_set)) { std::cerr << "AC1: [4] expected Global_set (prologue)\n"; return 6; }
+    auto ltee = asOneIdx(instrs[1], WasmVM::Opcode::Local_tee);
+    if (!ltee) { std::cerr << "AC1: [1] expected Local_tee{fp} (prologue)\n"; return 5; }
+    auto fsize = asI64Const(instrs[2]);
+    if (!fsize || fsize->value != 8) { std::cerr << "AC1: [2] expected I64_const{8} (frame size=4 for int x, rounded to 8)\n"; return 3; }
+    if (!is(instrs[3], WasmVM::Opcode::I64_add)) { std::cerr << "AC1: [3] expected I64_add (prologue)\n"; return 4; }
+    if (!is(instrs[B - 1], WasmVM::Opcode::Global_set)) { std::cerr << "AC1: [15] expected Global_set (prologue)\n"; return 6; }
 
     // &x → shadow-stack address of x at offset 0, then TAGGED with the mem[1]
     // nibble so it can be dereferenced through an opaque pointer:
     //   Local_get{fp}, I64_const{0}, I64_add, I64_const{mem1 tag}, I64_or, Local_set{p}
-    auto lgFp = asOneIdx(instrs[5], WasmVM::Opcode::Local_get);
-    if (!lgFp || lgFp->index != ltee->index) { std::cerr << "AC1: [5] expected Local_get{fp} (&x part 1)\n"; return 7; }
-    auto xOff = asI64Const(instrs[6]);
-    if (!xOff || xOff->value != 0) { std::cerr << "AC1: [6] expected I64_const{0} (x at frame offset 0)\n"; return 8; }
-    if (!is(instrs[7], WasmVM::Opcode::I64_add)) { std::cerr << "AC1: [7] expected I64_add (shadow-stack address of x)\n"; return 9; }
+    auto lgFp = asOneIdx(instrs[B + 0], WasmVM::Opcode::Local_get);
+    if (!lgFp || lgFp->index != ltee->index) { std::cerr << "AC1: [B+0] expected Local_get{fp} (&x part 1)\n"; return 7; }
+    auto xOff = asI64Const(instrs[B + 1]);
+    if (!xOff || xOff->value != 0) { std::cerr << "AC1: [B+1] expected I64_const{0} (x at frame offset 0)\n"; return 8; }
+    if (!is(instrs[B + 2], WasmVM::Opcode::I64_add)) { std::cerr << "AC1: [B+2] expected I64_add (shadow-stack address of x)\n"; return 9; }
     // Tag the address with the mem[1] nibble (I64_const{tag}, I64_or) before storing to p.
-    if (!asI64Const(instrs[8])) { std::cerr << "AC1: [8] expected I64_const{mem1 tag}\n"; return 10; }
-    if (!is(instrs[9], WasmVM::Opcode::I64_or)) { std::cerr << "AC1: [9] expected I64_or (apply mem1 tag)\n"; return 11; }
-    if (!is(instrs[10], WasmVM::Opcode::Local_set)) { std::cerr << "AC1: [10] expected Local_set (p = &x)\n"; return 12; }
+    if (!asI64Const(instrs[B + 3])) { std::cerr << "AC1: [B+3] expected I64_const{mem1 tag}\n"; return 10; }
+    if (!is(instrs[B + 4], WasmVM::Opcode::I64_or)) { std::cerr << "AC1: [B+4] expected I64_or (apply mem1 tag)\n"; return 11; }
+    if (!is(instrs[B + 5], WasmVM::Opcode::Local_set)) { std::cerr << "AC1: [B+5] expected Local_set (p = &x)\n"; return 12; }
 
     // *p = 5: rhs eval (I32_const{5}), then a tagged store through p that
     // dispatches on the pointer's tag nibble (shr_u, eq, if/else) and writes via
     // I32_store. Assert the structural invariants of the remainder.
     bool sawFive = false, sawShr = false, sawIf = false;
     int i32Stores = 0;
-    for (size_t k = 11; k < instrs.size(); ++k) {
+    for (size_t k = B + 6; k < instrs.size(); ++k) {
         auto c = asI32Const(instrs[k]);
         if (c && c->value == 5) sawFive = true;
         if (is(instrs[k], WasmVM::Opcode::I64_shr_u)) sawShr = true; // tag extraction
@@ -945,34 +938,35 @@ static int test_ac2_struct_field_offset() {
 
     const auto& instrs = wf.body;
 
-    // Prologue: 5 instrs (struct forces shadow stack even without explicit address-of)
-    //   [0] Global_get{0}  [1] I64_const{frameSize}  [2] I64_sub
-    //   [3] Local_tee{fp}  [4] Global_set{0}
-    if (instrs.size() < 5) { std::cerr << "AC2: too few instrs\n"; return 1; }
-    auto ltee = asOneIdx(instrs[3], WasmVM::Opcode::Local_tee);
-    if (!ltee) { std::cerr << "AC2: [3] expected Local_tee{fp}\n"; return 2; }
+    // Prologue: 16 instrs (struct forces shadow stack even without explicit
+    // address-of; #300, see test_memory_local_prologue_epilogue)
+    //   [0] Global_get{0}  [1] Local_tee{fp}  [2] I64_const{frameSize}  [3] I64_add ...
+    constexpr size_t B = 16;   // first body instruction
+    if (instrs.size() < B + 7) { std::cerr << "AC2: too few instrs\n"; return 1; }
+    auto ltee = asOneIdx(instrs[1], WasmVM::Opcode::Local_tee);
+    if (!ltee) { std::cerr << "AC2: [1] expected Local_tee{fp}\n"; return 2; }
 
-    // s.b body (starts at [5]):
-    //   [5] Local_get{fp}   — base of s (lvalue)
-    //   [6] I64_const{0}    — frame offset of s
-    //   [7] I64_add         — address of s
-    //   [8] I64_const{4}    — field offset of b (after 4-byte 'a')
-    //   [9] I64_add         — address of s.b
-    //   [10] I32_load{1}    — load field from shadow-stack memory
-    //   [11] Drop           — ExprStmt
-    auto lgFp = asOneIdx(instrs[5], WasmVM::Opcode::Local_get);
-    if (!lgFp || lgFp->index != ltee->index) { std::cerr << "AC2: [5] expected Local_get{fp}\n"; return 3; }
-    auto sOff = asI64Const(instrs[6]);
-    if (!sOff || sOff->value != 0) { std::cerr << "AC2: [6] expected I64_const{0} (s at frame offset 0)\n"; return 4; }
-    if (!is(instrs[7], WasmVM::Opcode::I64_add)) { std::cerr << "AC2: [7] expected I64_add (address of s)\n"; return 5; }
-    auto fieldOff = asI64Const(instrs[8]);
+    // s.b body (starts at [B]):
+    //   [B+0] Local_get{fp}   — base of s (lvalue)
+    //   [B+1] I64_const{0}    — frame offset of s
+    //   [B+2] I64_add         — address of s
+    //   [B+3] I64_const{4}    — field offset of b (after 4-byte 'a')
+    //   [B+4] I64_add         — address of s.b
+    //   [B+5] I32_load{1}     — load field from shadow-stack memory
+    //   [B+6] Drop            — ExprStmt
+    auto lgFp = asOneIdx(instrs[B + 0], WasmVM::Opcode::Local_get);
+    if (!lgFp || lgFp->index != ltee->index) { std::cerr << "AC2: [B+0] expected Local_get{fp}\n"; return 3; }
+    auto sOff = asI64Const(instrs[B + 1]);
+    if (!sOff || sOff->value != 0) { std::cerr << "AC2: [B+1] expected I64_const{0} (s at frame offset 0)\n"; return 4; }
+    if (!is(instrs[B + 2], WasmVM::Opcode::I64_add)) { std::cerr << "AC2: [B+2] expected I64_add (address of s)\n"; return 5; }
+    auto fieldOff = asI64Const(instrs[B + 3]);
     if (!fieldOff || fieldOff->value != 4) {
-        std::cerr << "AC2: [8] expected I64_const{4} (field 'b' at offset 4), got "
+        std::cerr << "AC2: [B+3] expected I64_const{4} (field 'b' at offset 4), got "
                   << (fieldOff ? std::to_string(fieldOff->value) : "?") << "\n"; return 6;
     }
-    if (!is(instrs[9],  WasmVM::Opcode::I64_add))   { std::cerr << "AC2: [9] expected I64_add (address of s.b)\n"; return 7; }
-    if (!is(instrs[10], WasmVM::Opcode::I32_load))   { std::cerr << "AC2: [10] expected I32_load (load s.b from mem[1])\n"; return 8; }
-    if (!is(instrs[11], WasmVM::Opcode::Drop))        { std::cerr << "AC2: [11] expected Drop (ExprStmt)\n"; return 9; }
+    if (!is(instrs[B + 4], WasmVM::Opcode::I64_add))   { std::cerr << "AC2: [B+4] expected I64_add (address of s.b)\n"; return 7; }
+    if (!is(instrs[B + 5], WasmVM::Opcode::I32_load))   { std::cerr << "AC2: [B+5] expected I32_load (load s.b from mem[1])\n"; return 8; }
+    if (!is(instrs[B + 6], WasmVM::Opcode::Drop))        { std::cerr << "AC2: [B+6] expected Drop (ExprStmt)\n"; return 9; }
 
     return 0;
 }

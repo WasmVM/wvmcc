@@ -32,15 +32,15 @@ int main() {
     WasmVM::FuncType ft0;
     ft0.params.push_back(WasmVM::ValueType::i64);
     ft0.results.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft0);
+    m.types.push_back(WasmVM::SubType(ft0));
 
     WasmVM::FuncType ft1;
     ft1.params.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft1);
+    m.types.push_back(WasmVM::SubType(ft1));
 
     WasmVM::FuncType ft2;
     ft2.results.push_back(WasmVM::ValueType::i32);
-    m.types.push_back(ft2);
+    m.types.push_back(WasmVM::SubType(ft2));
 
     {
         WasmVM::WasmImport imp;
@@ -141,7 +141,7 @@ int main() {
         gm.exports.push_back(gex);
 
         WasmVM::FuncType gft; // () -> ()
-        gm.types.push_back(gft);
+        gm.types.push_back(WasmVM::SubType(gft));
         WasmVM::WasmFunc gf;
         gf.typeidx = 0;
         gf.body.push_back(WasmVM::Instr::Global_get{(WasmVM::index_t)0}); // read imported errno
